@@ -157,14 +157,42 @@ func TestShortBufferRejected(t *testing.T) {
 }
 
 func TestResetDoesNotMutateCallerBuffer(t *testing.T) {
+	// The caller's reader already holds buffered bytes; a Reset must not repoint
+	// it, or those bytes are lost.
 	caller := bufio.NewReaderSize(strings.NewReader("A: v\r\n\r\nbody"), DefaultBufferSize)
+	_, err := caller.Peek(1)
+	require.NoError(t, err)
+
 	iter, err := NewFromPool(caller)
 	require.NoError(t, err)
 	require.Same(t, caller, iter.readerView())
+
+	// Switching to a raw reader must move off the caller's buffer, not re-Reset it.
 	require.NoError(t, iter.Reset(strings.NewReader("other")))
+	require.NotSame(t, caller, iter.readerView())
+
+	// The caller's buffer must still have its buffered bytes and its own source.
+	got, err := caller.Peek(1)
+	require.NoError(t, err)
+	require.Equal(t, "A", string(got))
+
+	// Re-adopting works again.
 	require.NoError(t, iter.Reset(caller))
-	require.NoError(t, iter.Reset(strings.NewReader("third")))
 	require.Same(t, caller, iter.readerView())
+}
+
+func TestFreeReleasesAdoptedReader(t *testing.T) {
+	caller := bufio.NewReaderSize(strings.NewReader("A: v\r\n\r\nbody"), DefaultBufferSize)
+	iter, err := NewFromPool(caller)
+	require.NoError(t, err)
+	iter.Free()
+
+	// A pooled iterator handed out for a new message must not still be pointed at
+	// the previous message's caller buffer.
+	other, err := NewFromPool(strings.NewReader("B: w\r\n\r\nbody"))
+	require.NoError(t, err)
+	require.NotSame(t, caller, other.readerView())
+	other.Free()
 }
 
 func TestDelimiterLineLimitBelowBufferFloorRejected(t *testing.T) {

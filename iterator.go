@@ -127,10 +127,14 @@ type frameState struct {
 // It is intentionally low-level and strives to reduce memory allocations as
 // much as possible.
 type Iter struct {
-	owned  *bufio.Reader
-	r      *bufio.Reader
-	offset int64
-	lines  int
+	// owned is the iterator-allocated buffer, reused across resets.
+	owned *bufio.Reader
+	// borrowed is a caller-supplied buffer. It is read from but never Reset,
+	// so the caller keeps its buffered bytes and its own source.
+	borrowed *bufio.Reader
+	r        *bufio.Reader
+	offset   int64
+	lines    int
 
 	maxNesting           int
 	maxHeaderSize        int
@@ -154,9 +158,10 @@ func NewFromPool(r io.Reader, opts ...Option) (*Iter, error) {
 
 // New creates an Iter reading a MIME tree from r.
 //
-// If r is a *bufio.Reader with Size() >= MinBufferSize, it is adopted and used
-// as is; otherwise r is wrapped in an iterator-owned reader. Options customize
-// the iterator limits; reasonably safe defaults are used when none are given.
+// If r is a *bufio.Reader with Size() >= MinBufferSize, it is read from
+// directly and left otherwise untouched; otherwise r is wrapped in an
+// iterator-owned reader. Options customize the iterator limits; reasonably safe
+// defaults are used when none are given.
 func New(r io.Reader, opts ...Option) (*Iter, error) {
 	iter := &Iter{}
 	if err := iter.init(r, opts...); err != nil {
@@ -166,9 +171,10 @@ func New(r io.Reader, opts ...Option) (*Iter, error) {
 }
 
 func (iter *Iter) init(r io.Reader, opts ...Option) error {
-	// A pooled Iter must not carry a buffer adopted for a previous message into
-	// a new one, or Reset would write through the old caller's buffer.
+	// A pooled Iter must not carry a buffer borrowed for a previous message into
+	// a new one, or a later Reset would write through the old caller's buffer.
 	iter.owned = nil
+	iter.borrowed = nil
 	iter.r = nil
 
 	iter.maxNesting = DefaultMaxMultipartNesting
@@ -183,10 +189,9 @@ func (iter *Iter) init(r io.Reader, opts ...Option) error {
 
 // Reset discards the current position and starts reading from r.
 //
-// A caller-supplied *bufio.Reader of sufficient size is adopted as the working
-// buffer; otherwise the iterator's own buffer is allocated or reused. Once a
-// caller buffer is adopted it stays the working buffer, so later Reset calls
-// reuse it rather than the iterator's own buffer.
+// A caller-supplied *bufio.Reader of sufficient size is read from directly but
+// is never Reset, so the caller's buffered bytes and source stay intact. Later
+// Reset calls with a plain io.Reader use the iterator's own buffer instead.
 func (iter *Iter) Reset(r io.Reader) error {
 	if iter.maxDelimiterLineSize < MinBufferSize {
 		return ErrInvalidLimit
@@ -196,13 +201,17 @@ func (iter *Iter) Reset(r io.Reader) error {
 		if br.Size() < MinBufferSize {
 			return ErrInvalidLimit
 		}
-		iter.owned = br
-	} else if iter.owned == nil {
-		iter.owned = bufio.NewReaderSize(r, DefaultBufferSize)
+		iter.borrowed = br
+		iter.r = br
 	} else {
-		iter.owned.Reset(r)
+		iter.borrowed = nil
+		if iter.owned == nil {
+			iter.owned = bufio.NewReaderSize(r, DefaultBufferSize)
+		} else {
+			iter.owned.Reset(r)
+		}
+		iter.r = iter.owned
 	}
-	iter.r = iter.owned
 
 	iter.offset = 0
 	iter.lines = 0
@@ -211,8 +220,10 @@ func (iter *Iter) Reset(r io.Reader) error {
 }
 
 // Free returns the Iter to the package-level pool. It does not affect the
-// underlying io.Reader. Calling Free is optional.
+// underlying io.Reader.
 func (iter *Iter) Free() {
+	iter.borrowed = nil
+	iter.r = nil
 	iterPool.Put(iter)
 }
 
