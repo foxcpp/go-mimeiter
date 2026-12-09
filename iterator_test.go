@@ -1,6 +1,7 @@
 package mimeiter
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"strings"
@@ -8,6 +9,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+// readerView exposes the current reader for tests without exporting internals.
+func (iter *Iter) readerView() *bufio.Reader {
+	return iter.r
+}
 
 var longLine = strings.Repeat("\n\n\r\r\r\n\r\000", (1<<20)/8)
 
@@ -64,15 +70,16 @@ func TestMultipartOnlyNewlines(t *testing.T) {
 func testMultipart(t *testing.T, r io.Reader, onlyNewlines bool) {
 	t.Parallel()
 
-	iter := New(r)
+	iter, err := New(r)
+	require.NoError(t, err)
 	require.NoError(t, iter.EnterMultipart("MyBoundary"))
 
 	buf := new(bytes.Buffer)
 
 	// Part1
-	ok, err := iter.NextPart()
+	begin, err := iter.NextPart()
 	require.NoError(t, err)
-	require.True(t, ok)
+	require.False(t, begin.Final)
 
 	hdr, err := iter.ReadHeader()
 	require.NoError(t, err)
@@ -93,9 +100,9 @@ func testMultipart(t *testing.T, r io.Reader, onlyNewlines bool) {
 	require.Equal(t, adjustNewlines("My value\r\nThe end."), buf.String(), "Value of first part")
 
 	// Part2
-	ok, err = iter.NextPart()
+	begin, err = iter.NextPart()
 	require.NoError(t, err)
-	require.True(t, ok)
+	require.False(t, begin.Final)
 
 	hdr, err = iter.ReadHeader()
 	require.NoError(t, err)
@@ -112,9 +119,9 @@ func testMultipart(t *testing.T, r io.Reader, onlyNewlines bool) {
 	}
 
 	// Part3
-	ok, err = iter.NextPart()
+	begin, err = iter.NextPart()
 	require.NoError(t, err)
-	require.True(t, ok)
+	require.False(t, begin.Final)
 
 	hdr, err = iter.ReadHeader()
 	require.NoError(t, err)
@@ -131,14 +138,40 @@ func testMultipart(t *testing.T, r io.Reader, onlyNewlines bool) {
 	)
 
 	// Part4
-	ok, err = iter.NextPart()
+	begin, err = iter.NextPart()
 	require.NoError(t, err)
-	require.True(t, ok)
+	require.False(t, begin.Final)
 
 	// Non-existent part5
-	ok, err = iter.NextPart()
+	begin, err = iter.NextPart()
 	require.NoError(t, err)
-	require.False(t, ok)
+	require.True(t, begin.Final)
 
 	require.NoError(t, iter.ExitMultipart())
+}
+
+func TestShortBufferRejected(t *testing.T) {
+	short := bufio.NewReaderSize(strings.NewReader("x"), MinBufferSize-1)
+	_, err := New(short)
+	require.ErrorIs(t, err, ErrInvalidLimit)
+}
+
+func TestResetDoesNotMutateCallerBuffer(t *testing.T) {
+	caller := bufio.NewReaderSize(strings.NewReader("A: v\r\n\r\nbody"), DefaultBufferSize)
+	iter, err := NewFromPool(caller)
+	require.NoError(t, err)
+	require.Same(t, caller, iter.readerView())
+	require.NoError(t, iter.Reset(strings.NewReader("other")))
+	require.NoError(t, iter.Reset(caller))
+	require.NoError(t, iter.Reset(strings.NewReader("third")))
+	require.Same(t, caller, iter.readerView())
+}
+
+func TestDelimiterLineLimitBelowBufferFloorRejected(t *testing.T) {
+	_, err := New(strings.NewReader("x"), WithMaxDelimiterLineSize(MinBufferSize-1))
+	require.ErrorIs(t, err, ErrInvalidLimit)
+}
+
+func TestBufferSizeCoversMaxRetention(t *testing.T) {
+	require.Equal(t, maxRetention+1, MinBufferSize)
 }

@@ -3,11 +3,36 @@ package mimeiter
 import (
 	"bufio"
 	"errors"
-	"fmt"
 	"io"
 	"sync"
 
 	"github.com/emersion/go-message/textproto"
+)
+
+const (
+	maxBoundaryLen = 70
+
+	// MinBufferSize is the exact decision window for a maximal close-delimiter:
+	// "\r\n" + "--" + 70-byte boundary + "--". A scratch buffer this large can
+	// always classify a complete candidate.
+	MinBufferSize = len("\r\n--") + maxBoundaryLen + len("--")
+
+	// maxRetention is what must be kept when a candidate is not yet classifiable:
+	// everything except the byte that would complete the window.
+	maxRetention = len("\r\n--") + maxBoundaryLen + 1
+)
+
+// DefaultBufferSize is the buffer size used when an unbuffered io.Reader is
+// given to New or NewFromPool.
+const DefaultBufferSize = 4096
+
+// DefaultMaxMultipartNesting is the default maximum number of nested multipart
+// frames when WithMaxNesting is not used.
+const DefaultMaxMultipartNesting = 6
+
+const (
+	defaultMaxHeaderSize        = 1 << 20
+	defaultMaxDelimiterLineSize = DefaultBufferSize
 )
 
 var iterPool = sync.Pool{
@@ -16,179 +41,241 @@ var iterPool = sync.Pool{
 	},
 }
 
-// MinBufferSize specifies the minimum buffer needed for the iterator
-// to work correctly. If
-const MinBufferSize = 76
-
-const DefaultBufferSize = 4096
-
-// DefaultMaxMultipartNesting is the default value if WithMaxMultipartNesting
-// is not used.
-const DefaultMaxMultipartNesting = 6
-
+// Option configures an Iter.
 type Option = func(*Iter)
 
-var ErrTooDeepMultipart = errors.New("too deep multipart nesting")
+var (
+	// ErrTooDeepMultipart is returned by EnterMultipart when the nesting budget
+	// is exhausted.
+	ErrTooDeepMultipart = errors.New("too deep multipart nesting")
 
-// ErrTruncatedMultipart may be returned by Iter.Read if boundary is encountered.
-var ErrTruncatedMultipart = errors.New("truncated multipart encountered")
+	// ErrInvalidBoundary is returned by EnterMultipart when the boundary is empty
+	// or longer than 70 bytes.
+	ErrInvalidBoundary = errors.New("invalid multipart boundary")
 
-// WithMaxMultipartNesting specifies the maximum amount of nested multiparts.
-// If a message with more multipart layers is encountered, ErrTooDeepMultipart
-// is returned.
-func WithMaxMultipartNesting(maxDepth int) Option {
+	// ErrDuplicateBoundary is returned by EnterMultipart when the boundary equals
+	// the boundary of an enclosing frame.
+	ErrDuplicateBoundary = errors.New("duplicate multipart boundary")
+
+	// ErrDelimiterTooLong is returned when a delimiter line exceeds the configured
+	// delimiter-line limit.
+	ErrDelimiterTooLong = errors.New("delimiter line too long")
+
+	// ErrTruncatedMultipart is returned when EOF arrives inside a multipart frame
+	// that never produced a close-delimiter.
+	ErrTruncatedMultipart = errors.New("truncated multipart")
+
+	// ErrHeaderTooLong is returned by ReadHeader when a header block exceeds the
+	// configured header-size limit.
+	ErrHeaderTooLong = errors.New("header block too long")
+
+	// ErrInvalidState is returned on API lifecycle violations.
+	ErrInvalidState = errors.New("invalid iterator state")
+
+	// ErrInvalidLimit is returned by New, NewFromPool or Reset when a configured
+	// limit is unusable.
+	ErrInvalidLimit = errors.New("invalid iterator limit")
+)
+
+// WithMaxNesting sets the maximum number of nested multipart frames. The root
+// message is not counted. Exceeding the limit makes EnterMultipart return
+// ErrTooDeepMultipart.
+func WithMaxNesting(maxDepth int) Option {
 	return func(iter *Iter) {
-		iter.maxMultipartNesting = maxDepth
+		iter.maxNesting = maxDepth
 	}
 }
 
-type partState struct {
+// WithMaxHeaderSize sets the maximum number of bytes accumulated for a single
+// header block. Exceeding it makes ReadHeader return ErrHeaderTooLong.
+func WithMaxHeaderSize(maxSize int) Option {
+	return func(iter *Iter) {
+		iter.maxHeaderSize = maxSize
+	}
+}
+
+// WithMaxDelimiterLineSize sets the maximum length of a whole delimiter line,
+// including leading newline, dashes, boundary, transport padding and terminator.
+// Values below MinBufferSize make New, NewFromPool or Reset return
+// ErrInvalidLimit. Exceeding the limit makes iteration return
+// ErrDelimiterTooLong.
+func WithMaxDelimiterLineSize(maxSize int) Option {
+	return func(iter *Iter) {
+		iter.maxDelimiterLineSize = maxSize
+	}
+}
+
+// PartBegin reports the framing bytes consumed by NextPart.
+type PartBegin struct {
+	// Final reports that a close-delimiter was consumed; the next Read yields
+	// epilogue or enclosing-body bytes.
+	Final bool
+	// RawDelimiter is every byte consumed as framing. It is valid until the next
+	// NextPart or Reset.
+	RawDelimiter []byte
+	// DelimiterOffset is the input offset of RawDelimiter[0].
+	DelimiterOffset int64
+}
+
+type frameState struct {
 	boundary string
+	depth    int
 }
 
-// Iter is the MIME tree iterator that can read arbitrarily nested MIME multipart
-// messages.
+// Iter reads a MIME tree from an io.Reader.
 //
-// It is intentionally low-level and strives to reduce memory allocations
-// as much as possible.
+// It is intentionally low-level and strives to reduce memory allocations as
+// much as possible.
 type Iter struct {
-	r         *bufio.Reader
-	ownBuffer bool
-	offset    int
-	lines     int
+	owned  *bufio.Reader
+	r      *bufio.Reader
+	offset int64
+	lines  int
 
-	maxMultipartNesting int
-	partsStack          []partState
+	maxNesting           int
+	maxHeaderSize        int
+	maxDelimiterLineSize int
+
+	frames       []frameState
+	hdrScratch   []byte
+	delimScratch []byte
 }
 
-// NewFromPool is equivalent to New but uses package-level sync.Pool
-// to efficiently reuse underlying buffers and Iter objects.
-//
-// When NewFromPool it is recommended to not pass bufio.Reader
-// as r and let Iter manage its own buffer.
-func NewFromPool(r io.Reader, opts ...Option) *Iter {
+// NewFromPool is equivalent to New but reuses Iter objects and scratch buffers
+// from a package-level sync.Pool.
+func NewFromPool(r io.Reader, opts ...Option) (*Iter, error) {
 	iter := iterPool.Get().(*Iter)
-	iter.init(r, opts...)
-	return iter
+	if err := iter.init(r, opts...); err != nil {
+		iterPool.Put(iter)
+		return nil, err
+	}
+	return iter, nil
 }
 
-// New creates Iter reading MIME tree from io.Reader.
+// New creates an Iter reading a MIME tree from r.
 //
-// If provided Reader is buffered (bufio.Reader), it is used as is, otherwise
-// bufio.Reader is created (available via Iter.Buffered method).
-//
-// Provided Option objects can be used to customize Iter limits. If none
-// are provided - reasonably safe defaults are used.
-func New(r io.Reader, opts ...Option) *Iter {
+// If r is a *bufio.Reader with Size() >= MinBufferSize, it is adopted and used
+// as is; otherwise r is wrapped in an iterator-owned reader. Options customize
+// the iterator limits; reasonably safe defaults are used when none are given.
+func New(r io.Reader, opts ...Option) (*Iter, error) {
 	iter := &Iter{}
-	iter.init(r, opts...)
-	return iter
+	if err := iter.init(r, opts...); err != nil {
+		return nil, err
+	}
+	return iter, nil
 }
 
-func (iter *Iter) init(r io.Reader, opts ...Option) {
-	iter.maxMultipartNesting = DefaultMaxMultipartNesting
+func (iter *Iter) init(r io.Reader, opts ...Option) error {
+	// A pooled Iter must not carry a buffer adopted for a previous message into
+	// a new one, or Reset would write through the old caller's buffer.
+	iter.owned = nil
+	iter.r = nil
+
+	iter.maxNesting = DefaultMaxMultipartNesting
+	iter.maxHeaderSize = defaultMaxHeaderSize
+	iter.maxDelimiterLineSize = defaultMaxDelimiterLineSize
 	for _, opt := range opts {
 		opt(iter)
 	}
 
-	iter.Reset(r)
+	return iter.Reset(r)
 }
 
-// Free returns the Iter object to package internal pool. It does not
-// affect used Reader in any way. It is optional to call Free.
+// Reset discards the current position and starts reading from r.
+//
+// A caller-supplied *bufio.Reader of sufficient size is adopted as the working
+// buffer; otherwise the iterator's own buffer is allocated or reused. Once a
+// caller buffer is adopted it stays the working buffer, so later Reset calls
+// reuse it rather than the iterator's own buffer.
+func (iter *Iter) Reset(r io.Reader) error {
+	if iter.maxDelimiterLineSize < MinBufferSize {
+		return ErrInvalidLimit
+	}
+
+	if br, ok := r.(*bufio.Reader); ok {
+		if br.Size() < MinBufferSize {
+			return ErrInvalidLimit
+		}
+		iter.owned = br
+	} else if iter.owned == nil {
+		iter.owned = bufio.NewReaderSize(r, DefaultBufferSize)
+	} else {
+		iter.owned.Reset(r)
+	}
+	iter.r = iter.owned
+
+	iter.offset = 0
+	iter.lines = 0
+	iter.frames = iter.frames[:0]
+	return nil
+}
+
+// Free returns the Iter to the package-level pool. It does not affect the
+// underlying io.Reader. Calling Free is optional.
 func (iter *Iter) Free() {
 	iterPool.Put(iter)
 }
 
+// Read reads body bytes of the current section. It returns io.EOF at a section
+// end.
 func (iter *Iter) Read(p []byte) (n int, err error) {
-	panic("TODO")
+	// TODO(Task 5): implement section reads.
+	return 0, io.EOF
 }
 
-func (iter *Iter) Buffered() *bufio.Reader {
-	return iter.r
-}
-
-func (iter *Iter) Reset(r io.Reader) {
-	if iter.ownBuffer {
-		iter.r.Reset(r)
-	} else {
-		buf, ok := r.(*bufio.Reader)
-		if !ok {
-			buf = bufio.NewReaderSize(r, DefaultBufferSize)
-			iter.ownBuffer = true
-		}
-		if buf.Size() < MinBufferSize {
-			panic("Provided buffer is smaller than MinBufferSize")
-		}
-		iter.r = buf
-	}
-
-	iter.lines = 0
-	iter.offset = 0
-	if iter.partsStack == nil {
-		iter.partsStack = make([]partState, 0, DefaultMaxMultipartNesting)
-	} else {
-		iter.partsStack = iter.partsStack[:0]
-	}
-}
-
-func (iter *Iter) Offset() int {
+// Offset returns the number of input bytes consumed since the message start,
+// including bytes discarded by NextPart and ExitMultipart.
+func (iter *Iter) Offset() int64 {
 	return iter.offset
 }
 
+// Lines returns the number of CRLF line endings consumed since the message
+// start, including bytes discarded by NextPart and ExitMultipart.
 func (iter *Iter) Lines() int {
 	return iter.lines
 }
 
+// ResetLines resets the line counter without touching the byte offset.
 func (iter *Iter) ResetLines() {
 	iter.lines = 0
 }
 
+// ReadHeader reads and parses the current section's header block.
 func (iter *Iter) ReadHeader() (textproto.Header, error) {
-	hdr, err := textproto.ReadHeader(iter.r)
-	if err != nil {
-		// TODO: Reader here may be in an inconsistent state. Check if it is a parse error
-		// and try to recover.
-		return hdr, fmt.Errorf("read header: %w", err)
-	}
-	// TODO: Update offset. Possibly by calculating header size of hdr.
-	return hdr, nil
+	// TODO(Task 4): implement header scanning.
+	return textproto.Header{}, ErrInvalidState
 }
 
-// EnterMultipart starts reading multipart body using specified boundary.
-// If Iter is already reading from a multipart, this starts reading
-// the nested multipart - boundary and part separators for outer
-// multipart are still considered and remembered.
-//
-// If EnterMultipart fails, the Iter is left in a consistent state before
-// it is called but some amount of message data may be discarded
-//
-// After EnterMultipart completes, Iter will be reading multipart
-// prologue - that is, data before first boundary. To start reading
-// first part, NextPart should be called.
+// RawHeader returns the exact bytes of the last header block read, including
+// the terminating blank line. It is valid until the next NextPart or Reset.
+func (iter *Iter) RawHeader() []byte {
+	// TODO(Task 4): implement header scanning.
+	return nil
+}
+
+// EnterMultipart starts reading a multipart body using boundary. Nested calls
+// enter nested multiparts on the same iterator.
 func (iter *Iter) EnterMultipart(boundary string) error {
-	if len(iter.partsStack) == iter.maxMultipartNesting {
-		return ErrTooDeepMultipart
-	}
-	panic("TODO")
+	// TODO(Task 5): implement multipart frame entry.
+	return ErrInvalidState
 }
 
-// NextPart switches to reading the next part, skipping remaining data of
-// the current part if necessary. Returned boolean indicates whether
-// NextPart there is a part to read - if false is returned it means
-// the final boundary was consumed and there is nothing to read - Read
-// will return io.EOF. Note that ExitMultipart must still be called
-// in this case.
-//
-// NextPart does nothing to consume part header, if any. Iter.ReadHeader
-// should be used for this immediately after successful NextPart.
-func (iter *Iter) NextPart() (bool, error) {
-	panic("TODO")
+// NextPart advances to the next part, discarding unread bytes of the current
+// section, and reports the consumed framing bytes.
+func (iter *Iter) NextPart() (PartBegin, error) {
+	// TODO(Task 5): implement multipart frame advancement.
+	return PartBegin{}, ErrInvalidState
 }
 
-// ExitMultipart finishes reading the current multipart entity, skipping
-// remaining data if necessary.
-// It must be called after one or more NextPart calls.
+// ExitMultipart finishes the current multipart frame, discarding unread bytes.
 func (iter *Iter) ExitMultipart() error {
-	panic("TODO")
+	// TODO(Task 5): implement multipart frame exit.
+	return ErrInvalidState
+}
+
+// Boundary returns the innermost frame's boundary, or an empty string outside a
+// frame.
+func (iter *Iter) Boundary() string {
+	// TODO(Task 5): implement multipart frame entry.
+	return ""
 }
