@@ -1,15 +1,21 @@
 package mimeiter
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"flag"
 	"fmt"
+	"io"
+	"mime"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/emersion/go-message/textproto"
 	"github.com/stretchr/testify/require"
 )
 
@@ -154,4 +160,135 @@ func TestNodeRecordLineDistinguishesBody(t *testing.T) {
 
 func TestNodeRecordLineShowsError(t *testing.T) {
 	require.Equal(t, "0 d1 !boom", oneLine(nodeRecord{Path: "0", Depth: 1, Err: "boom"}))
+}
+
+func TestWalkBaselineSimpleMultipart(t *testing.T) {
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b\r\nContent-Type: text/plain\r\n\r\ntwo\r\n--b--\r\n")
+
+	got := walkBaseline(msg)
+	require.Len(t, got, 3)
+	require.Equal(t, "0", got[0].Path)
+	require.Equal(t, "multipart/mixed", got[0].ContentType)
+	require.Equal(t, "0.0", got[1].Path)
+	require.Equal(t, int64(3), got[1].BodyLen)
+	require.Equal(t, "0.1", got[2].Path)
+	require.Empty(t, got[1].Err)
+}
+
+// nodeKind classifies an entity by the media type of its header block.
+type nodeKind int
+
+const (
+	kindLeaf nodeKind = iota
+	kindMultipart
+	kindEmbedded
+)
+
+// classifyType reduces a Content-Type value to the media type the walkers
+// dispatch on and its nodeKind. The media type is lowercased and stripped of
+// parameters, so two parsers that read the same Content-Type report the same
+// string. A missing or unparseable value classifies as a leaf of type "".
+func classifyType(headerValue string) (string, map[string]string, nodeKind) {
+	mt, params, _ := mime.ParseMediaType(headerValue)
+	mt = strings.ToLower(mt)
+
+	switch {
+	case strings.HasPrefix(mt, "multipart/"):
+		return mt, params, kindMultipart
+	case mt == "message/rfc822", mt == "message/global":
+		return mt, params, kindEmbedded
+	}
+	return mt, params, kindLeaf
+}
+
+// childPath renders the index-th child of path.
+func childPath(path string, index int) string {
+	return path + "." + strconv.Itoa(index)
+}
+
+// walkBaseline parses data with go-message/textproto and returns one record per
+// node in document order. The root is path "0" at depth 1; a child of a node
+// at path p is p.<index> at depth one greater.
+func walkBaseline(data []byte) []nodeRecord {
+	var out []nodeRecord
+	baselineNode(bytes.NewReader(data), "0", 1, &out)
+	return out
+}
+
+// baselineNode records the entity whose header block starts at r. r begins at a
+// header block: the root message, or the embedded message inside a
+// message/rfc822 or message/global body.
+func baselineNode(r io.Reader, path string, depth int, out *[]nodeRecord) {
+	br := bufio.NewReader(r)
+
+	var (
+		hdr textproto.Header
+		err error
+	)
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("panic: %v", p)
+			}
+		}()
+		hdr, err = textproto.ReadHeader(br)
+	}()
+	if err != nil {
+		*out = append(*out, nodeRecord{Path: path, Depth: depth, Err: err.Error()})
+		return
+	}
+	baselineBody(br, hdr, path, depth, out)
+}
+
+// baselinePart records one multipart part. Its header was parsed by NextPart,
+// so it is written as-is and only the body is read.
+func baselinePart(part *textproto.Part, path string, depth int, out *[]nodeRecord) {
+	baselineBody(part, part.Header, path, depth, out)
+}
+
+// baselineBody records the entity whose header is hdr and whose body is read
+// from r. A library panic is recorded as an Err on this node and discards any
+// records this node already produced, so a failure stops its own subtree
+// without disturbing already-recorded siblings.
+func baselineBody(r io.Reader, hdr textproto.Header, path string, depth int, out *[]nodeRecord) {
+	saved := len(*out)
+	defer func() {
+		if p := recover(); p != nil {
+			*out = (*out)[:saved]
+			*out = append(*out, nodeRecord{Path: path, Depth: depth, Err: fmt.Sprintf("panic: %v", p)})
+		}
+	}()
+
+	mt, params, kind := classifyType(hdr.Get("Content-Type"))
+
+	switch kind {
+	case kindMultipart:
+		*out = append(*out, nodeRecord{Path: path, Depth: depth, ContentType: mt})
+		mr := textproto.NewMultipartReader(r, params["boundary"])
+		for i := 0; ; i++ {
+			part, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				*out = append(*out, nodeRecord{Path: childPath(path, i), Depth: depth + 1, Err: err.Error()})
+				break
+			}
+			baselinePart(part, childPath(path, i), depth+1, out)
+		}
+
+	case kindEmbedded:
+		*out = append(*out, nodeRecord{Path: path, Depth: depth, ContentType: mt})
+		baselineNode(r, childPath(path, 0), depth+1, out)
+
+	default:
+		h := sha256.New()
+		n, err := io.Copy(h, r)
+		rec := nodeRecord{Path: path, Depth: depth, ContentType: mt, BodyLen: n}
+		copy(rec.BodySHA[:], h.Sum(nil))
+		if err != nil {
+			rec.Err = err.Error()
+		}
+		*out = append(*out, rec)
+	}
 }
