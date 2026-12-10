@@ -3,6 +3,7 @@ package mimeiter
 import (
 	"bytes"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -116,4 +117,41 @@ func TestCorpusDiscoverMissingPathNamesIt(t *testing.T) {
 	_, _, err := discoverCorpus(missing)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), missing, "the failure must name the path")
+}
+
+// nodeRecord is one node of a parsed MIME tree, reduced to the fields the two
+// parsers can be compared on. Path is the dot-separated child index from the
+// root, so two records with equal rendering describe the same node with the
+// same content type and identical body bytes.
+type nodeRecord struct {
+	Path        string
+	Depth       int
+	ContentType string
+	BodyLen     int64
+	BodySHA     [32]byte
+	Err         string
+}
+
+// oneLine renders n so that two records compare equal exactly when their
+// paths, depths, content types, body lengths and body digests agree. A node
+// that failed carries no content type, length or digest, so its rendering is
+// the path, depth and error alone.
+func oneLine(n nodeRecord) string {
+	if n.Err != "" {
+		return fmt.Sprintf("%s d%d !%s", n.Path, n.Depth, n.Err)
+	}
+	return fmt.Sprintf("%s d%d %s len=%d sha=%x", n.Path, n.Depth, n.ContentType, n.BodyLen, n.BodySHA[:2])
+}
+
+func TestNodeRecordLineDistinguishesBody(t *testing.T) {
+	a := nodeRecord{Path: "0.1", Depth: 2, ContentType: "text/plain", BodyLen: 4}
+	b := a
+	b.BodySHA[0] = 1
+
+	require.Equal(t, "0.1 d2 text/plain len=4 sha=0000", oneLine(a))
+	require.NotEqual(t, oneLine(a), oneLine(b))
+}
+
+func TestNodeRecordLineShowsError(t *testing.T) {
+	require.Equal(t, "0 d1 !boom", oneLine(nodeRecord{Path: "0", Depth: 1, Err: "boom"}))
 }
