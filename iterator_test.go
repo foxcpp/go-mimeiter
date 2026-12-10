@@ -203,3 +203,232 @@ func TestDelimiterLineLimitBelowBufferFloorRejected(t *testing.T) {
 func TestBufferSizeCoversMaxRetention(t *testing.T) {
 	require.Equal(t, maxRetention+1, MinBufferSize)
 }
+
+// scanStep drives the scanner without the public API. It repeatedly asks for a
+// delimiter, consumes the body bytes that precede it, then consumes the
+// delimiter itself. body accumulates every body byte seen, including bytes
+// produced across buffer refills. allowBare stays in force until a body byte is
+// consumed, so a candidate straddling a refill at the section start is still
+// eligible.
+func scanStep(t *testing.T, iter *Iter, boundary string, allowBare bool) (body []byte, kind delimKind, raw []byte, err error) {
+	t.Helper()
+
+	bare := allowBare
+	for {
+		bodyLen, k, scanErr := iter.scanDelimiter(boundary, bare)
+		if scanErr != nil {
+			return body, k, nil, scanErr
+		}
+
+		if bodyLen > 0 {
+			b := make([]byte, bodyLen)
+			if _, err := io.ReadFull(iter.r, b); err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+			iter.consume(b)
+			body = append(body, b...)
+			bare = false
+		}
+
+		if k == delimNone {
+			if bodyLen == 0 {
+				return body, delimNone, nil, io.EOF
+			}
+			continue
+		}
+
+		raw, kind, err = iter.consumeDelimiter(boundary)
+		return body, kind, raw, err
+	}
+}
+
+// chunkReader returns one byte per Read to force repeated buffer refills.
+type chunkReader struct {
+	data string
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	p[0] = r.data[0]
+	r.data = r.data[1:]
+	return 1, nil
+}
+
+func TestDelimiterStrictRecognition(t *testing.T) {
+	const input = "--b\r\n\r\nbody--bExtra\r\n\r\nmore\r\n--b  \r\n\r\nlast\r\n--b--\r\n"
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+
+	body, kind, raw, err := scanStep(t, iter, "b", true)
+	require.NoError(t, err)
+	require.Empty(t, body)
+	require.Equal(t, delimPart, kind)
+	require.Equal(t, "--b\r\n", string(raw))
+
+	// "--bExtra" is mid-line: it must stay body. The padded delimiter is
+	// recognized and its padding is part of the framing bytes.
+	body, kind, raw, err = scanStep(t, iter, "b", false)
+	require.NoError(t, err)
+	require.Equal(t, "\r\nbody--bExtra\r\n\r\nmore", string(body))
+	require.Equal(t, delimPart, kind)
+	require.Equal(t, "\r\n--b  \r\n", string(raw))
+
+	body, kind, raw, err = scanStep(t, iter, "b", true)
+	require.NoError(t, err)
+	require.Equal(t, "\r\nlast", string(body))
+	require.Equal(t, delimFinal, kind)
+	require.Equal(t, "\r\n--b--\r\n", string(raw))
+}
+
+func TestDelimiterRequiresLineStart(t *testing.T) {
+	t.Run("mid-line", func(t *testing.T) {
+		iter, err := New(strings.NewReader("x--b\r\n--b\r\n"))
+		require.NoError(t, err)
+
+		body, kind, raw, err := scanStep(t, iter, "b", true)
+		require.NoError(t, err)
+		require.Equal(t, "x--b", string(body))
+		require.Equal(t, delimPart, kind)
+		require.Equal(t, "\r\n--b\r\n", string(raw))
+	})
+
+	t.Run("chunk starts with dash-boundary", func(t *testing.T) {
+		// allowBare=false models a pointer sitting mid-line, so a leading
+		// "--b" cannot be a delimiter.
+		iter, err := New(strings.NewReader("--b\r\n\r\n--b\r\n"))
+		require.NoError(t, err)
+
+		body, kind, raw, err := scanStep(t, iter, "b", false)
+		require.NoError(t, err)
+		require.Equal(t, "--b\r\n", string(body))
+		require.Equal(t, delimPart, kind)
+		require.Equal(t, "\r\n--b\r\n", string(raw))
+	})
+}
+
+func TestDelimiterLongestNewline(t *testing.T) {
+	iter, err := New(strings.NewReader("body\r\r\n--b\r\n"))
+	require.NoError(t, err)
+
+	body, kind, raw, err := scanStep(t, iter, "b", false)
+	require.NoError(t, err)
+	require.Equal(t, "body\r", string(body))
+	require.Equal(t, delimPart, kind)
+	require.Equal(t, "\r\n--b\r\n", string(raw))
+}
+
+func TestDelimiterFinalAtEOF(t *testing.T) {
+	t.Run("no trailing line break", func(t *testing.T) {
+		iter, err := New(strings.NewReader("--b--"))
+		require.NoError(t, err)
+
+		body, kind, raw, err := scanStep(t, iter, "b", true)
+		require.NoError(t, err)
+		require.Empty(t, body)
+		require.Equal(t, delimFinal, kind)
+		require.Equal(t, "--b--", string(raw))
+	})
+
+	t.Run("trailing CRLF included", func(t *testing.T) {
+		iter, err := New(strings.NewReader("--b--\r\n"))
+		require.NoError(t, err)
+
+		_, kind, raw, err := scanStep(t, iter, "b", true)
+		require.NoError(t, err)
+		require.Equal(t, delimFinal, kind)
+		require.Equal(t, "--b--\r\n", string(raw))
+	})
+
+	t.Run("trailing padding at EOF", func(t *testing.T) {
+		iter, err := New(strings.NewReader("--b--  "))
+		require.NoError(t, err)
+
+		_, kind, raw, err := scanStep(t, iter, "b", true)
+		require.NoError(t, err)
+		require.Equal(t, delimFinal, kind)
+		require.Equal(t, "--b--  ", string(raw))
+	})
+}
+
+func TestDelimiterAtMaxBoundaryAcrossRefill(t *testing.T) {
+	b := strings.Repeat("z", maxBoundaryLen)
+	input := "--" + b + "\r\n\r\nx\r\n--" + b + "--\r\n"
+	reader := bufio.NewReaderSize(&chunkReader{data: input}, MinBufferSize)
+	iter, err := New(reader)
+	require.NoError(t, err)
+
+	body, kind, raw, err := scanStep(t, iter, b, true)
+	require.NoError(t, err)
+	require.Empty(t, body)
+	require.Equal(t, delimPart, kind)
+	require.Equal(t, "--"+b+"\r\n", string(raw))
+
+	body, kind, raw, err = scanStep(t, iter, b, true)
+	require.NoError(t, err)
+	require.Equal(t, "\r\nx", string(body))
+	require.Equal(t, delimFinal, kind)
+	require.Equal(t, "\r\n--"+b+"--\r\n", string(raw))
+}
+
+func TestDelimiterPaddingLimit(t *testing.T) {
+	t.Run("padding beyond the limit", func(t *testing.T) {
+		input := "--b" + strings.Repeat(" ", 100) + "\r\n"
+		iter, err := New(strings.NewReader(input), WithMaxDelimiterLineSize(MinBufferSize))
+		require.NoError(t, err)
+
+		_, _, _, err = scanStep(t, iter, "b", true)
+		require.ErrorIs(t, err, ErrDelimiterTooLong)
+	})
+
+	t.Run("line exactly at the limit", func(t *testing.T) {
+		// Leading newline absent: 2 dashes + 1 boundary byte + 71 pad + CRLF.
+		input := "--b" + strings.Repeat(" ", MinBufferSize-5) + "\r\n"
+		iter, err := New(strings.NewReader(input), WithMaxDelimiterLineSize(MinBufferSize))
+		require.NoError(t, err)
+
+		_, kind, raw, err := scanStep(t, iter, "b", true)
+		require.NoError(t, err)
+		require.Equal(t, delimPart, kind)
+		require.Equal(t, input, string(raw))
+	})
+}
+
+func TestEnterMultipartValidation(t *testing.T) {
+	t.Run("boundary length", func(t *testing.T) {
+		iter, err := New(strings.NewReader("x"))
+		require.NoError(t, err)
+		require.Empty(t, iter.Boundary())
+
+		require.ErrorIs(t, iter.EnterMultipart(""), ErrInvalidBoundary)
+		require.ErrorIs(t, iter.EnterMultipart(strings.Repeat("x", maxBoundaryLen+1)), ErrInvalidBoundary)
+		require.Empty(t, iter.Boundary())
+		require.Empty(t, iter.frames)
+	})
+
+	t.Run("duplicate of enclosing boundary", func(t *testing.T) {
+		iter, err := New(strings.NewReader("x"), WithMaxNesting(2))
+		require.NoError(t, err)
+		iter.frames = append(iter.frames, frameState{boundary: "outer"})
+
+		require.ErrorIs(t, iter.EnterMultipart("outer"), ErrDuplicateBoundary)
+		require.Len(t, iter.frames, 1)
+		require.Equal(t, "outer", iter.Boundary())
+	})
+
+	t.Run("nesting budget", func(t *testing.T) {
+		iter, err := New(strings.NewReader("x"), WithMaxNesting(1))
+		require.NoError(t, err)
+		iter.frames = append(iter.frames, frameState{boundary: "outer"})
+
+		require.ErrorIs(t, iter.EnterMultipart("inner"), ErrTooDeepMultipart)
+		require.Len(t, iter.frames, 1)
+	})
+
+	t.Run("max length accepted", func(t *testing.T) {
+		iter, err := New(strings.NewReader("x"))
+		require.NoError(t, err)
+		require.NoError(t, iter.EnterMultipart(strings.Repeat("x", maxBoundaryLen)))
+	})
+}

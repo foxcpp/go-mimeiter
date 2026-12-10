@@ -2,6 +2,7 @@ package mimeiter
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"sync"
@@ -33,6 +34,18 @@ const DefaultMaxMultipartNesting = 6
 const (
 	defaultMaxHeaderSize        = 1 << 20
 	defaultMaxDelimiterLineSize = DefaultBufferSize
+)
+
+// delimKind classifies a delimiter candidate.
+type delimKind int
+
+const (
+	// delimNone reports that no delimiter starts at the scan position.
+	delimNone delimKind = iota
+	// delimPart reports a delimiter that opens another part.
+	delimPart
+	// delimFinal reports a close-delimiter.
+	delimFinal
 )
 
 var iterPool = sync.Pool{
@@ -266,9 +279,32 @@ func (iter *Iter) RawHeader() []byte {
 
 // EnterMultipart starts reading a multipart body using boundary. Nested calls
 // enter nested multiparts on the same iterator.
+//
+// It validates before touching the reader: a boundary that is empty, longer
+// than maxBoundaryLen, or equal to an enclosing frame's is rejected and no
+// frame is pushed. Trailing linear whitespace is stripped, matching the
+// receiver rule for boundary parameters.
 func (iter *Iter) EnterMultipart(boundary string) error {
-	// TODO(Task 5): implement multipart frame entry.
-	return ErrInvalidState
+	end := len(boundary)
+	for end > 0 && (boundary[end-1] == ' ' || boundary[end-1] == '\t') {
+		end--
+	}
+	boundary = boundary[:end]
+
+	if len(boundary) < 1 || len(boundary) > maxBoundaryLen {
+		return ErrInvalidBoundary
+	}
+	for _, f := range iter.frames {
+		if f.boundary == boundary {
+			return ErrDuplicateBoundary
+		}
+	}
+	if len(iter.frames) >= iter.maxNesting {
+		return ErrTooDeepMultipart
+	}
+
+	// TODO(Task 5): push the frame and reset the section to prologue.
+	return nil
 }
 
 // NextPart advances to the next part, discarding unread bytes of the current
@@ -287,6 +323,339 @@ func (iter *Iter) ExitMultipart() error {
 // Boundary returns the innermost frame's boundary, or an empty string outside a
 // frame.
 func (iter *Iter) Boundary() string {
-	// TODO(Task 5): implement multipart frame entry.
-	return ""
+	if len(iter.frames) == 0 {
+		return ""
+	}
+	return iter.frames[len(iter.frames)-1].boundary
+}
+
+// crlf is the byte sequence counted by Lines.
+var crlf = []byte("\r\n")
+
+// consume accounts for p having been read from the input.
+func (iter *Iter) consume(p []byte) {
+	iter.offset += int64(len(p))
+	iter.lines += bytes.Count(p, crlf)
+}
+
+// delimStatus is the outcome of classifying a single delimiter candidate.
+type delimStatus int
+
+const (
+	// statusNoMatch means the candidate is body bytes, not a delimiter.
+	statusNoMatch delimStatus = iota
+	// statusMatch means the candidate is a delimiter of the returned kind.
+	statusMatch
+	// statusNeedMore means more buffered input is required to decide.
+	statusNeedMore
+	// statusTooLong means the delimiter line exceeds the configured limit.
+	statusTooLong
+)
+
+// classifyDelimiter classifies buf, which must begin exactly at a candidate
+// framing start: either a bare "--boundary", or a newline followed by it.
+//
+// On statusMatch it returns the kind and the number of leading bytes that form
+// the delimiter. For delimPart that span ends after the terminating line break;
+// for delimFinal it ends after the closing "--" and any transport padding, so
+// the caller may still consume an optional trailing line break. limit bounds the
+// whole delimiter line and atEOF reports that buf is the entire remaining input.
+func classifyDelimiter(buf []byte, dash string, limit int, atEOF bool) (delimKind, int, delimStatus) {
+	framing := 0
+	switch {
+	case bytes.HasPrefix(buf, []byte("\r\n"+dash)):
+		framing = 2
+	case bytes.HasPrefix(buf, []byte("\n"+dash)):
+		framing = 1
+	case bytes.HasPrefix(buf, []byte(dash)):
+		framing = 0
+	default:
+		return delimNone, 0, statusNoMatch
+	}
+
+	rest := buf[framing+len(dash):]
+
+	pad := 0
+	for pad < len(rest) && (rest[pad] == ' ' || rest[pad] == '\t') {
+		pad++
+	}
+
+	lineLen := framing + len(dash) + pad
+	if lineLen > limit {
+		return delimNone, 0, statusTooLong
+	}
+
+	if pad == len(rest) {
+		if atEOF {
+			return delimNone, 0, statusNoMatch
+		}
+		// A line that already fills the limit cannot take a terminator.
+		if lineLen >= limit {
+			return delimNone, 0, statusTooLong
+		}
+		return delimNone, 0, statusNeedMore
+	}
+
+	switch rest[pad] {
+	case '\n':
+		if lineLen+1 > limit {
+			return delimNone, 0, statusTooLong
+		}
+		return delimPart, framing + len(dash) + pad + 1, statusMatch
+
+	case '\r':
+		if pad+1 >= len(rest) {
+			if atEOF {
+				return delimNone, 0, statusNoMatch
+			}
+			return delimNone, 0, statusNeedMore
+		}
+		if rest[pad+1] != '\n' {
+			return delimNone, 0, statusNoMatch
+		}
+		if lineLen+2 > limit {
+			return delimNone, 0, statusTooLong
+		}
+		return delimPart, framing + len(dash) + pad + 2, statusMatch
+
+	case '-':
+		// A close-delimiter is dash-boundary "--" without padding in between.
+		if pad != 0 {
+			return delimNone, 0, statusNoMatch
+		}
+		if pad+1 >= len(rest) {
+			if atEOF {
+				return delimNone, 0, statusNoMatch
+			}
+			return delimNone, 0, statusNeedMore
+		}
+		if rest[pad+1] != '-' {
+			return delimNone, 0, statusNoMatch
+		}
+		core := framing + len(dash) + 2
+		if core > limit {
+			return delimNone, 0, statusTooLong
+		}
+		return delimFinal, core, statusMatch
+	}
+
+	return delimNone, 0, statusNoMatch
+}
+
+// delimiterWindow is the number of bytes inspected at once when classifying a
+// delimiter. It is the input buffer size, capped by the configured delimiter
+// line limit: an undecided candidate can never be longer than the limit, and
+// looking further would accept a line the limit is meant to reject. Both
+// operands are at least MinBufferSize, so the window always covers a maximal
+// unpadded candidate.
+//
+// A padded delimiter whose line exceeds this window cannot be classified and is
+// reported as ErrDelimiterTooLong; with the default buffer and limit that means
+// padding up to DefaultBufferSize is handled.
+func (iter *Iter) delimiterWindow() int {
+	if iter.maxDelimiterLineSize < iter.r.Size() {
+		return iter.maxDelimiterLineSize
+	}
+	return iter.r.Size()
+}
+
+// retainedSuffix returns the length of the longest suffix of buf that could be
+// the beginning of a delimiter split by a buffer refill.
+func retainedSuffix(buf []byte, dash string) int {
+	p1 := []byte("\r\n" + dash)
+	p2 := []byte("\n" + dash)
+
+	max := len(p1)
+	if len(buf) < max {
+		max = len(buf)
+	}
+	for l := max; l > 0; l-- {
+		suffix := buf[len(buf)-l:]
+		if bytes.HasPrefix(p1, suffix) || bytes.HasPrefix(p2, suffix) {
+			return l
+		}
+	}
+	return 0
+}
+
+// peek returns up to delimiterWindow buffered bytes without consuming them.
+// A nil error means the window is full; io.EOF means buf is all that remains.
+// Any other error is returned as-is so a failing reader cannot spin the scanner.
+func (iter *Iter) peek() ([]byte, error) {
+	b, err := iter.r.Peek(iter.delimiterWindow())
+	if err == bufio.ErrBufferFull {
+		return b, nil
+	}
+	return b, err
+}
+
+// scanDelimiter reports where the next delimiter begins relative to the current
+// position, without consuming anything.
+//
+// bodyLen is the number of leading bytes that are body. When kind is delimNone
+// the caller should consume bodyLen bytes and call again, or stop on io.EOF;
+// kind is never a delimiter at that point. allowBare permits a delimiter with no
+// preceding newline, which is valid only at the very start of a section.
+//
+// The scanner peeks the input buffer only; it never relays body bytes through a
+// scratch buffer. An undecidable candidate is retained from its framing start,
+// so the caller makes progress before a refill. A candidate that fills the
+// window without resolving cannot grow further inside the buffer and is
+// reported as ErrDelimiterTooLong.
+func (iter *Iter) scanDelimiter(boundary string, allowBare bool) (bodyLen int, kind delimKind, err error) {
+	dash := "--" + boundary
+	dashBytes := []byte(dash)
+	window := iter.delimiterWindow()
+
+	buf, peekErr := iter.peek()
+	atEOF := peekErr == io.EOF
+	if peekErr != nil && !atEOF {
+		return 0, delimNone, peekErr
+	}
+	if len(buf) == 0 {
+		if atEOF {
+			return 0, delimNone, io.EOF
+		}
+		return 0, delimNone, nil
+	}
+
+	for from := 0; ; {
+		k := bytes.Index(buf[from:], dashBytes)
+		if k < 0 {
+			break
+		}
+		k += from
+
+		framing := -1
+		switch {
+		case allowBare && k == 0:
+			framing = 0
+		case k >= 2 && buf[k-2] == '\r' && buf[k-1] == '\n':
+			framing = k - 2
+		case k >= 1 && buf[k-1] == '\n':
+			framing = k - 1
+		}
+		if framing < 0 {
+			from = k + 1
+			continue
+		}
+
+		hit, _, status := classifyDelimiter(buf[framing:], dash, iter.maxDelimiterLineSize, atEOF)
+		switch status {
+		case statusMatch:
+			return framing, hit, nil
+		case statusTooLong:
+			return 0, delimNone, ErrDelimiterTooLong
+		case statusNeedMore:
+			if framing > 0 {
+				return framing, delimNone, nil
+			}
+			if !atEOF && len(buf) >= window {
+				return 0, delimNone, ErrDelimiterTooLong
+			}
+			return 0, delimNone, nil
+		default:
+			from = k + 1
+		}
+	}
+
+	if atEOF {
+		return len(buf), delimNone, nil
+	}
+
+	keep := retainedSuffix(buf, dash)
+	if allowBare && len(buf) < len(dashBytes) && bytes.HasPrefix(dashBytes, buf) {
+		keep = len(buf)
+	}
+	if keep >= len(buf) {
+		return 0, delimNone, nil
+	}
+	return len(buf) - keep, delimNone, nil
+}
+
+// consumeDelimiter consumes the delimiter at the current position, which a prior
+// scanDelimiter call must have reported. It returns the framing bytes in scratch
+// storage and their kind. For a close-delimiter it also consumes trailing
+// transport padding and an optional line break.
+func (iter *Iter) consumeDelimiter(boundary string) (raw []byte, kind delimKind, err error) {
+	dash := "--" + boundary
+
+	buf, peekErr := iter.peek()
+	atEOF := peekErr == io.EOF
+	if peekErr != nil && !atEOF {
+		return nil, delimNone, peekErr
+	}
+	kind, core, status := classifyDelimiter(buf, dash, iter.maxDelimiterLineSize, atEOF)
+	switch status {
+	case statusMatch:
+	case statusTooLong:
+		return nil, delimNone, ErrDelimiterTooLong
+	default:
+		return nil, delimNone, ErrInvalidState
+	}
+
+	// Copy the framing out of the peek window before discarding it. This reuses
+	// the scratch capacity across calls and copies each framing byte once.
+	iter.delimScratch = append(iter.delimScratch[:0], buf[:core]...)
+	iter.consume(iter.delimScratch)
+	if _, err := iter.r.Discard(core); err != nil {
+		return nil, kind, err
+	}
+
+	if kind == delimFinal {
+		iter.delimScratch, err = iter.consumeFinalTail(iter.delimScratch)
+		if err != nil {
+			return nil, kind, err
+		}
+	}
+	return iter.delimScratch, kind, nil
+}
+
+// consumeFinalTail consumes the transport padding and optional line break that
+// may follow a close-delimiter, appending them to raw. Padding and the line
+// break together count against the delimiter-line limit.
+func (iter *Iter) consumeFinalTail(raw []byte) ([]byte, error) {
+	for {
+		buf, peekErr := iter.peek()
+		if peekErr != nil && peekErr != io.EOF {
+			return raw, peekErr
+		}
+
+		n := 0
+		for n < len(buf) && (buf[n] == ' ' || buf[n] == '\t') {
+			n++
+		}
+		if n > 0 {
+			if len(raw)+n > iter.maxDelimiterLineSize {
+				return raw, ErrDelimiterTooLong
+			}
+			raw = append(raw, buf[:n]...)
+			iter.consume(buf[:n])
+			if _, err := iter.r.Discard(n); err != nil {
+				return raw, err
+			}
+			continue
+		}
+
+		// No padding: a line break ends the framing, otherwise the input is done.
+		end := 0
+		switch {
+		case len(buf) >= 2 && buf[0] == '\r' && buf[1] == '\n':
+			end = 2
+		case len(buf) >= 1 && buf[0] == '\n':
+			end = 1
+		}
+		if end == 0 {
+			return raw, nil
+		}
+		if len(raw)+end > iter.maxDelimiterLineSize {
+			return raw, ErrDelimiterTooLong
+		}
+		raw = append(raw, buf[:end]...)
+		iter.consume(buf[:end])
+		if _, err := iter.r.Discard(end); err != nil {
+			return raw, err
+		}
+		return raw, nil
+	}
 }
