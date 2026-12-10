@@ -1184,9 +1184,11 @@ func rebuildIter(data []byte, opts ...Option) ([]byte, error) {
 }
 
 // rebuildIterOffset is rebuildIter plus the iterator's final input offset, which
-// is the number of bytes the reconstruction consumed. A full reconstruction of
-// data consumes exactly len(data) bytes, so a caller can tell a real walk from
-// one that returns its input untouched.
+// is the number of bytes the reconstruction consumed. A walk that abandons a
+// section reports an offset short of len(data); a completed walk reports exactly
+// len(data). The offset does not by itself prove the output was assembled from
+// the reported spans, since an implementation that walks the message and then
+// returns its input also consumes every byte.
 func rebuildIterOffset(data []byte, opts ...Option) (out []byte, offset int64, err error) {
 	return rebuildFromReader(bytes.NewReader(data), opts...)
 }
@@ -1344,8 +1346,7 @@ func TestRebuildIterUsesReportedSpansNotInput(t *testing.T) {
 	// section.
 	want := bytes.ReplaceAll(msg, []byte("Z"), []byte("Q"))
 	require.Equal(t, string(want), string(got))
-	require.Equal(t, int64(len(msg)), off, "reconstruction must consume every input byte")
-	require.Equal(t, 3, strings.Count(string(got), "Q"), "prologue, body and epilogue must each be emitted")
+	require.Equal(t, int64(len(msg)), off, "the walk must reach the end of the input")
 }
 
 func TestReconstruction(t *testing.T) {
