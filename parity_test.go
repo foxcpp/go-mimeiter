@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -106,15 +107,55 @@ func TestCorpusDiscoverDirectoryIsSortedAndFiltered(t *testing.T) {
 func TestCorpusDiscoverSkipsOversizedUnlessAll(t *testing.T) {
 	oldMax, oldAll := *corpusMaxBytes, *corpusAll
 	t.Cleanup(func() { *corpusMaxBytes, *corpusAll = oldMax, oldAll })
-	*corpusMaxBytes, *corpusAll = 32, false
+	*corpusMaxBytes = 32
 
 	dir := t.TempDir()
 	big := filepath.Join(dir, "big.eml")
 	require.NoError(t, os.WriteFile(big, bytes.Repeat([]byte("x"), 64), 0o600))
 
-	files, skipped := corpusFiles(t, dir)
-	require.Empty(t, files)
-	require.Equal(t, 1, skipped)
+	t.Run("cap-enabled-skips", func(t *testing.T) {
+		*corpusAll = false
+		files, skipped := corpusFiles(t, dir)
+		require.Empty(t, files)
+		require.Equal(t, 1, skipped)
+	})
+
+	t.Run("all-includes", func(t *testing.T) {
+		*corpusAll = true
+		files, skipped := corpusFiles(t, dir)
+		require.Equal(t, []string{big}, files)
+		require.Zero(t, skipped)
+	})
+}
+
+// corpusFatalEnv guards the helper that calls corpusFiles on a missing path.
+// corpusFiles reports its failure with t.Fatalf, which runtime.Goexit turns into
+// a failed test rather than a recoverable panic, so the only way to observe it
+// from a test is in a separate process.
+const corpusFatalEnv = "MIMEITER_CORPUS_FATAL_HELPER"
+
+// TestHelperProcessCorpusFatal is not a real test: it is the child of
+// TestCorpusFilesFatalNamesPath and runs only when corpusFatalEnv is set.
+func TestHelperProcessCorpusFatal(t *testing.T) {
+	path := os.Getenv(corpusFatalEnv)
+	if path == "" {
+		t.Skip("helper process only")
+	}
+	corpusFiles(t, path)
+}
+
+func TestCorpusFilesFatalNamesPath(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "absent")
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcessCorpusFatal")
+	cmd.Env = append(os.Environ(), corpusFatalEnv+"="+missing)
+	out, err := cmd.CombinedOutput()
+
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, "the helper must fail, output:\n%s", out)
+	require.NotZero(t, exitErr.ExitCode())
+	require.Contains(t, string(out), missing, "the failure must name the missing path")
+	require.Contains(t, string(out), "mimeiter: corpus", "the failure must come from corpusFiles")
 }
 
 func TestCorpusDiscoverMissingPathNamesIt(t *testing.T) {
@@ -188,6 +229,55 @@ func TestWalkIterMatchesBaselineOnPlainMultipart(t *testing.T) {
 	}
 }
 
+// TestWalkersAgreeOnTruncated pins the record shape both walkers produce when
+// the input ends inside a multipart frame: one record per node in the same
+// order, at the same path and depth, with the error text the only permitted
+// difference. go-message reports the failing NextPart call, Iter the truncated
+// section.
+func TestWalkersAgreeOnTruncated(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  string
+	}{
+		{
+			name: "inner-multipart-closes-outer-truncated",
+			msg:  "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: multipart/alternative; boundary=c\r\n\r\n--c\r\nContent-Type: text/plain\r\n\r\ninner\r\n--c--\r\n",
+		},
+		{
+			name: "outer-truncated-without-inner-multipart",
+			msg:  "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n",
+		},
+		{
+			name: "embedded-body-truncated",
+			msg:  "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: text/plain\r\n\r\nbody\r\n",
+		},
+		{
+			name: "prologue-truncated",
+			msg:  "Content-Type: multipart/mixed; boundary=b\r\n\r\nprologue",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			base := walkBaseline([]byte(c.msg))
+			got, err := walkIter([]byte(c.msg))
+			require.NoError(t, err)
+			require.Len(t, got, len(base), "both walkers must record the same nodes")
+
+			for i := range base {
+				require.Equalf(t, base[i].Path, got[i].Path, "record %d path", i)
+				require.Equalf(t, base[i].Depth, got[i].Depth, "record %d depth", i)
+				if base[i].Err == "" && got[i].Err == "" {
+					require.Equalf(t, oneLine(base[i]), oneLine(got[i]), "record %d content", i)
+					continue
+				}
+				require.NotEmptyf(t, base[i].Err, "record %d: baseline must fail", i)
+				require.NotEmptyf(t, got[i].Err, "record %d: iter must fail", i)
+			}
+		})
+	}
+}
+
 // walkIter parses data with Iter and returns records in the same shape as
 // walkBaseline. A root-level failure is returned as an error, since there is no
 // record to attach it to; every deeper failure becomes an Err on its node.
@@ -251,21 +341,26 @@ func iterBody(iter *Iter, hdr textproto.Header, path string, depth int, out *[]n
 // one child per part. The prologue contributes no record; it is framing. The
 // boundary comes from the Content-Type parameter, never from Iter.Boundary,
 // which reports the enclosing frame once a part is entered.
+//
+// The frame is popped on every exit path. A failed epilogue drain is recorded as
+// the child following the last part, the position the next NextPart would have
+// reported, so the walk keeps the shape go-message produces for the same input.
 func iterMultipart(iter *Iter, boundary, path string, depth int, out *[]nodeRecord) {
 	if err := iter.EnterMultipart(boundary); err != nil {
 		*out = append(*out, nodeRecord{Path: childPath(path, 0), Depth: depth + 1, Err: err.Error()})
 		return
 	}
+	defer func() { _ = iter.ExitMultipart() }()
 
 	// The prologue ends at the first delimiter and is discarded.
 	if _, err := io.Copy(io.Discard, iter); err != nil {
 		*out = append(*out, nodeRecord{Path: childPath(path, 0), Depth: depth + 1, Err: err.Error()})
-		_ = iter.ExitMultipart()
 		return
 	}
 
-	clean := false
+	clean, next := false, 0
 	for i := 0; ; i++ {
+		next = i
 		begin, err := iter.NextPart()
 		if err != nil {
 			*out = append(*out, nodeRecord{Path: childPath(path, i), Depth: depth + 1, Err: err.Error()})
@@ -285,13 +380,13 @@ func iterMultipart(iter *Iter, boundary, path string, depth int, out *[]nodeReco
 	}
 
 	// The epilogue is framing and contributes no record. It can only be read
-	// once the close-delimiter was consumed.
+	// once the close-delimiter was consumed, and it ends at the enclosing
+	// delimiter, so draining it fails when the enclosing frame is truncated.
 	if clean {
 		if _, err := io.Copy(io.Discard, iter); err != nil {
-			return
+			*out = append(*out, nodeRecord{Path: childPath(path, next), Depth: depth + 1, Err: err.Error()})
 		}
 	}
-	_ = iter.ExitMultipart()
 }
 
 // nodeKind classifies an entity by the media type of its header block.
