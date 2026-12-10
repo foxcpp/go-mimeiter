@@ -466,3 +466,182 @@ func TestEnterMultipartValidation(t *testing.T) {
 		require.NoError(t, iter.EnterMultipart(strings.Repeat("x", maxBoundaryLen)))
 	})
 }
+
+func TestPrologueAndEpilogueReadable(t *testing.T) {
+	const input = "pro\r\n--b\r\n\r\nbody\r\n--b--\r\nepi"
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	prologue, err := io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Equal(t, "pro", string(prologue))
+
+	begin, err := iter.NextPart()
+	require.NoError(t, err)
+	require.False(t, begin.Final)
+
+	body, err := io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Equal(t, "\r\nbody", string(body))
+
+	begin, err = iter.NextPart()
+	require.NoError(t, err)
+	require.True(t, begin.Final)
+
+	epilogue, err := io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Equal(t, "epi", string(epilogue))
+
+	require.NoError(t, iter.ExitMultipart())
+	require.Equal(t, int64(len(input)), iter.Offset())
+	require.Equal(t, bytes.Count([]byte(input), []byte("\r\n")), iter.Lines())
+}
+
+// TestNextPartReportsFraming pins that the reported span ends exactly where the
+// part header begins, with the line break of the delimiter line counted as
+// framing.
+func TestNextPartReportsFraming(t *testing.T) {
+	const input = "pro\r\n--b\r\n\r\nbody\r\n--b--\r\nepi"
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	_, err = io.ReadAll(iter)
+	require.NoError(t, err)
+
+	checks := []struct {
+		raw   string
+		final bool
+	}{
+		{raw: "\r\n--b\r\n"},
+		{raw: "\r\n--b--\r\n", final: true},
+	}
+	for _, want := range checks {
+		before := iter.Offset()
+		begin, err := iter.NextPart()
+		require.NoError(t, err)
+		require.Equal(t, want.final, begin.Final)
+		require.Equal(t, want.raw, string(begin.RawDelimiter))
+		require.Equal(t, before, begin.DelimiterOffset)
+		require.Equal(t, begin.DelimiterOffset+int64(len(begin.RawDelimiter)), iter.Offset())
+
+		_, err = io.ReadAll(iter)
+		require.NoError(t, err)
+	}
+}
+
+func TestEmptyBodyBareDelimiter(t *testing.T) {
+	// The first part's header is the blank line, so its body is empty and the
+	// close-delimiter follows with no preceding line break of its own.
+	t.Run("blank-line header", func(t *testing.T) {
+		const input = "--b\r\n\r\n--b--\r\n"
+		iter, err := New(strings.NewReader(input))
+		require.NoError(t, err)
+		require.NoError(t, iter.EnterMultipart("b"))
+
+		begin, err := iter.NextPart()
+		require.NoError(t, err)
+		require.False(t, begin.Final)
+		require.Equal(t, "--b\r\n", string(begin.RawDelimiter))
+
+		n, err := iter.Read(make([]byte, 8))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.EOF)
+
+		begin, err = iter.NextPart()
+		require.NoError(t, err)
+		require.True(t, begin.Final)
+	})
+
+	// A zero-length header: the close-delimiter is the first byte of the body
+	// section, with no line break before it.
+	t.Run("zero-length header", func(t *testing.T) {
+		const input = "--b\r\n--b--\r\n"
+		iter, err := New(strings.NewReader(input))
+		require.NoError(t, err)
+		require.NoError(t, iter.EnterMultipart("b"))
+
+		_, err = iter.NextPart()
+		require.NoError(t, err)
+
+		n, err := iter.Read(make([]byte, 8))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.EOF)
+
+		begin, err := iter.NextPart()
+		require.NoError(t, err)
+		require.True(t, begin.Final)
+		require.Equal(t, "--b--\r\n", string(begin.RawDelimiter))
+	})
+}
+
+func TestLifecycleViolations(t *testing.T) {
+	iter, err := New(strings.NewReader("--b\r\n\r\nx\r\n--b--\r\n"))
+	require.NoError(t, err)
+
+	_, err = iter.NextPart()
+	require.ErrorIs(t, err, ErrInvalidState)
+	require.ErrorIs(t, iter.ExitMultipart(), ErrInvalidState)
+
+	require.NoError(t, iter.EnterMultipart("b"))
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+
+	_, err = iter.NextPart()
+	require.ErrorIs(t, err, ErrInvalidState)
+	require.NoError(t, iter.ExitMultipart())
+}
+
+func TestExitMultipartSkipsBody(t *testing.T) {
+	const input = "--b\r\n\r\nbody\r\n--b--\r\n"
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+
+	require.NoError(t, iter.ExitMultipart())
+	require.Equal(t, int64(len(input)), iter.Offset())
+	require.Equal(t, bytes.Count([]byte(input), []byte("\r\n")), iter.Lines())
+}
+
+func TestExitMultipartFromPrologue(t *testing.T) {
+	const input = "pro\r\n--b\r\n\r\nbody\r\n--b--\r\nepi\r\n"
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	require.NoError(t, iter.ExitMultipart())
+	require.Equal(t, int64(len(input)), iter.Offset())
+	require.Equal(t, bytes.Count([]byte(input), []byte("\r\n")), iter.Lines())
+	require.Empty(t, iter.frames)
+}
+
+// TestBodyLongerThanBufferDrains pins that a body spanning many buffer refills
+// is emitted in full and only ends at its delimiter, even when the destination
+// slice fills up before the delimiter is in view.
+func TestBodyLongerThanBufferDrains(t *testing.T) {
+	body := strings.Repeat("x", 3*DefaultBufferSize)
+	input := "--b\r\n\r\n" + body + "\r\n--b--\r\n"
+
+	iter, err := New(&chunkReader{data: input})
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+
+	// The blank line that ended the empty header surface as section bytes.
+	got, err := io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Equal(t, "\r\n"+body, string(got))
+
+	begin, err := iter.NextPart()
+	require.NoError(t, err)
+	require.True(t, begin.Final)
+	require.Equal(t, int64(len(input)), iter.Offset())
+}

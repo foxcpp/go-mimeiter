@@ -136,9 +136,27 @@ type PartBegin struct {
 	DelimiterOffset int64
 }
 
+// section identifies which part of a multipart frame Read emits.
+type section int
+
+const (
+	// sectionPrologue precedes the first delimiter of a multipart frame.
+	sectionPrologue section = iota
+	// sectionBody spans a part between two delimiters.
+	sectionBody
+	// sectionEpilogue follows a close-delimiter.
+	sectionEpilogue
+)
+
 type frameState struct {
 	boundary string
 	depth    int
+	section  section
+	// allowBare reports that a delimiter may begin at the current position
+	// without a preceding line break. It holds at a section start, where the
+	// line break before the delimiter is either absent or already consumed as
+	// framing, and is cleared by the first byte emitted or discarded.
+	allowBare bool
 }
 
 // Iter reads a MIME tree from an io.Reader.
@@ -252,10 +270,88 @@ func (iter *Iter) Free() {
 }
 
 // Read reads body bytes of the current section. It returns io.EOF at a section
-// end.
+// end, leaving the delimiter that ends the section unconsumed for NextPart.
 func (iter *Iter) Read(p []byte) (n int, err error) {
-	// TODO(Task 5): implement section reads.
-	return 0, io.EOF
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(iter.frames) == 0 {
+		return iter.readRaw(p)
+	}
+
+	f := &iter.frames[len(iter.frames)-1]
+	boundary, bounded := iter.sectionBoundary(f)
+	if !bounded {
+		return iter.readRaw(p)
+	}
+
+	written := 0
+	for written < len(p) {
+		bodyLen, kind, scanErr := iter.scanDelimiter(boundary, f.allowBare)
+		if scanErr != nil {
+			if scanErr == io.EOF {
+				// TODO(Task 7): report ErrTruncatedMultipart after emitting the
+				// available bytes.
+				if written == 0 {
+					return 0, io.EOF
+				}
+				return written, nil
+			}
+			return written, scanErr
+		}
+
+		if bodyLen > 0 {
+			buf, peekErr := iter.peek()
+			if peekErr != nil && peekErr != io.EOF {
+				return written, peekErr
+			}
+			emitted := copy(p[written:], buf[:bodyLen])
+			iter.consume(buf[:emitted])
+			if _, discErr := iter.r.Discard(emitted); discErr != nil {
+				return written + emitted, discErr
+			}
+			written += emitted
+			f.allowBare = false
+
+			// The delimiter lies beyond the remaining body, so filling p ends the
+			// call without a section end.
+			if emitted < bodyLen {
+				return written, nil
+			}
+		}
+
+		if kind != delimNone {
+			return written, io.EOF
+		}
+		if bodyLen == 0 {
+			return written, nil
+		}
+	}
+	return written, nil
+}
+
+// readRaw copies bytes straight out of the input buffer until EOF. It serves the
+// root body and the outermost epilogue, which no delimiter ends.
+func (iter *Iter) readRaw(p []byte) (int, error) {
+	n, err := iter.r.Read(p)
+	iter.consume(p[:n])
+	return n, err
+}
+
+// sectionBoundary returns the boundary that ends the current section of f and
+// whether such a boundary exists. A frame's own boundary ends its prologue and
+// body; the enclosing frame's boundary ends its epilogue, and the outermost
+// epilogue runs to EOF.
+//
+// f must be the innermost frame.
+func (iter *Iter) sectionBoundary(f *frameState) (string, bool) {
+	if f.section != sectionEpilogue {
+		return f.boundary, true
+	}
+	if len(iter.frames) < 2 {
+		return "", false
+	}
+	return iter.frames[len(iter.frames)-2].boundary, true
 }
 
 // Offset returns the number of input bytes consumed since the message start,
@@ -314,21 +410,158 @@ func (iter *Iter) EnterMultipart(boundary string) error {
 		return ErrTooDeepMultipart
 	}
 
-	// TODO(Task 5): push the frame and reset the section to prologue.
+	// Entering a nested multipart means the enclosing body has content, so a
+	// delimiter without a preceding newline can no longer start there.
+	if n := len(iter.frames); n > 0 {
+		iter.frames[n-1].allowBare = false
+	}
+	iter.frames = append(iter.frames, frameState{
+		boundary:  boundary,
+		depth:     len(iter.frames) + 1,
+		section:   sectionPrologue,
+		allowBare: true,
+	})
 	return nil
 }
 
 // NextPart advances to the next part, discarding unread bytes of the current
 // section, and reports the consumed framing bytes.
+//
+// It returns ErrInvalidState when no frame is open or when the frame's
+// close-delimiter has already been consumed; ExitMultipart must be called in the
+// latter case.
 func (iter *Iter) NextPart() (PartBegin, error) {
-	// TODO(Task 5): implement multipart frame advancement.
-	return PartBegin{}, ErrInvalidState
+	if len(iter.frames) == 0 {
+		return PartBegin{}, ErrInvalidState
+	}
+
+	f := &iter.frames[len(iter.frames)-1]
+	if f.section == sectionEpilogue {
+		return PartBegin{}, ErrInvalidState
+	}
+	if err := iter.discardSection(f, f.boundary); err != nil {
+		// TODO(Task 7): report ErrTruncatedMultipart for io.EOF.
+		return PartBegin{}, err
+	}
+
+	offset := iter.Offset()
+	raw, kind, err := iter.consumeDelimiter(f.boundary)
+	if err != nil {
+		return PartBegin{}, err
+	}
+
+	f.section = sectionBody
+	if kind == delimFinal {
+		f.section = sectionEpilogue
+	}
+	f.allowBare = true
+	return PartBegin{
+		Final:           kind == delimFinal,
+		RawDelimiter:    raw,
+		DelimiterOffset: offset,
+	}, nil
 }
 
 // ExitMultipart finishes the current multipart frame, discarding unread bytes.
+// The frame is popped even when the input ends without a close-delimiter.
+//
+// ExitMultipart returns ErrInvalidState when no frame is open.
 func (iter *Iter) ExitMultipart() error {
-	// TODO(Task 5): implement multipart frame exit.
-	return ErrInvalidState
+	if len(iter.frames) == 0 {
+		return ErrInvalidState
+	}
+
+	f := &iter.frames[len(iter.frames)-1]
+	for f.section != sectionEpilogue {
+		if err := iter.discardSection(f, f.boundary); err != nil {
+			if err == io.EOF {
+				// TODO(Task 7): report ErrTruncatedMultipart.
+				iter.popFrame()
+				return nil
+			}
+			return err
+		}
+
+		_, kind, err := iter.consumeDelimiter(f.boundary)
+		if err != nil {
+			return err
+		}
+		f.section = sectionBody
+		if kind == delimFinal {
+			f.section = sectionEpilogue
+		}
+		f.allowBare = true
+	}
+
+	boundary, bounded := iter.sectionBoundary(f)
+	if bounded {
+		if err := iter.discardSection(f, boundary); err != nil && err != io.EOF {
+			return err
+		}
+	} else if err := iter.drainRaw(); err != nil {
+		return err
+	}
+
+	iter.popFrame()
+	return nil
+}
+
+// popFrame drops the innermost frame. The enclosing section resumes at a
+// delimiter framing start, where the inner close-delimiter may already have
+// consumed the preceding line break, so bare recognition is enabled there.
+func (iter *Iter) popFrame() {
+	iter.frames = iter.frames[:len(iter.frames)-1]
+	if n := len(iter.frames); n > 0 {
+		iter.frames[n-1].allowBare = true
+	}
+}
+
+// discardSection drops bytes of f's current section until the delimiter that
+// ends it, without copying them anywhere. The section boundary is the frame's
+// own boundary, or the enclosing frame's for an epilogue. io.EOF is returned when
+// the input ends before the boundary.
+func (iter *Iter) discardSection(f *frameState, boundary string) error {
+	for {
+		bodyLen, kind, err := iter.scanDelimiter(boundary, f.allowBare)
+		if err != nil {
+			return err
+		}
+
+		if bodyLen > 0 {
+			buf, peekErr := iter.peek()
+			if peekErr != nil && peekErr != io.EOF {
+				return peekErr
+			}
+			iter.consume(buf[:bodyLen])
+			if _, discErr := iter.r.Discard(bodyLen); discErr != nil {
+				return discErr
+			}
+			f.allowBare = false
+		}
+
+		if kind != delimNone {
+			return nil
+		}
+	}
+}
+
+// drainRaw drops the rest of the input, which no delimiter bounds.
+func (iter *Iter) drainRaw() error {
+	for {
+		buf, err := iter.peek()
+		if len(buf) > 0 {
+			iter.consume(buf)
+			if _, discErr := iter.r.Discard(len(buf)); discErr != nil {
+				return discErr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // Boundary returns the innermost frame's boundary, or an empty string outside a
