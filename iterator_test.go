@@ -1441,3 +1441,54 @@ func TestReconstructFailsWhenSectionSkipped(t *testing.T) {
 	want = strings.ReplaceAll(want, "second", "")
 	require.Equal(t, want, reconstructSkippingBodies(t, input, "b"))
 }
+
+// TestLFLinesCountZero pins that Lines() counts CRLF specifically: an LF-only
+// message still advances Offset() but reports no line endings, since no byte
+// pair matching CRLF exists in the input.
+func TestLFLinesCountZero(t *testing.T) {
+	const input = "--b\nContent-Type: text/plain\n\nfirst body\nsecond line\n--b\n\nlast\n--b--\nepilogue\n"
+
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	for {
+		begin, err := iter.NextPart()
+		require.NoError(t, err)
+		if begin.Final {
+			break
+		}
+		_, err = iter.ReadHeader()
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, iter)
+		require.NoError(t, err)
+	}
+	require.NoError(t, iter.ExitMultipart())
+	_, err = io.Copy(io.Discard, iter)
+	require.NoError(t, err)
+
+	require.NotContains(t, input, "\r")
+	require.Equal(t, 0, iter.Lines())
+	require.Equal(t, int64(len(input)), iter.Offset())
+}
+
+// TestFoldedHeaderLargerThanBuffer covers a single logical header line whose
+// continuations together exceed the read buffer, which is ordinary DKIM-sized
+// mail. Header values are unfolded, so the continuation whitespace collapses to
+// a single space.
+func TestFoldedHeaderLargerThanBuffer(t *testing.T) {
+	const cont = "\r\n\t"
+	first := strings.Repeat("x", DefaultBufferSize)
+	second := strings.Repeat("y", DefaultBufferSize)
+	input := "X-Folded:" + cont + first + cont + second + "\r\n\r\nbody"
+
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+
+	hdr, err := iter.ReadHeader()
+	require.NoError(t, err)
+	require.Equal(t, first+" "+second, hdr.Get("X-Folded"))
+
+	// RawHeader keeps the original folding byte for byte.
+	require.Equal(t, input[:len(input)-len("body")], string(iter.RawHeader()))
+}
