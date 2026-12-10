@@ -864,3 +864,111 @@ func baselineWriteMultipart(w io.Writer, boundary string, r io.Reader) error {
 	}
 	return mw.Close()
 }
+
+// byteDiff locates the first position at which two byte sequences disagree.
+// Offset is that index, measured from the start of both inputs. Want and Got
+// carry up to 16 bytes beginning at Offset from the wanted and the observed
+// input respectively; either is empty when that input ends at Offset. The
+// strings hold the raw bytes, so invalid UTF-8 is preserved as given.
+type byteDiff struct {
+	Offset    int
+	Want, Got string
+}
+
+// firstByteDiff returns the first differing offset between want and got with
+// context from each side, and false when the inputs are equal byte for byte. A
+// shorter input that is a prefix of the longer differs at the shorter length, so
+// its context is empty there.
+func firstByteDiff(want, got []byte) (byteDiff, bool) {
+	n := min(len(want), len(got))
+	offset := -1
+	for i := 0; i < n; i++ {
+		if want[i] != got[i] {
+			offset = i
+			break
+		}
+	}
+	if offset < 0 {
+		if len(want) == len(got) {
+			return byteDiff{}, false
+		}
+		offset = n
+	}
+
+	context := func(b []byte) string {
+		if offset >= len(b) {
+			return ""
+		}
+		return string(b[offset:min(offset+16, len(b))])
+	}
+	return byteDiff{Offset: offset, Want: context(want), Got: context(got)}, true
+}
+
+func TestFirstByteDiffReportsOffsetAndContext(t *testing.T) {
+	d, ok := firstByteDiff([]byte("abcdef"), []byte("abcXef"))
+	require.True(t, ok)
+	require.Equal(t, 3, d.Offset)
+	require.Equal(t, "def", d.Want)
+	require.Equal(t, "Xef", d.Got)
+
+	_, ok = firstByteDiff([]byte("same"), []byte("same"))
+	require.False(t, ok)
+
+	_, ok = firstByteDiff(nil, nil)
+	require.False(t, ok)
+}
+
+func TestFirstByteDiffHandlesPrefix(t *testing.T) {
+	d, ok := firstByteDiff([]byte("abcdef"), []byte("abc"))
+	require.True(t, ok)
+	require.Equal(t, 3, d.Offset)
+	require.Equal(t, "def", d.Want)
+	require.Empty(t, d.Got)
+
+	d, ok = firstByteDiff([]byte("abc"), []byte("abcdef"))
+	require.True(t, ok)
+	require.Equal(t, 3, d.Offset)
+	require.Empty(t, d.Want)
+	require.Equal(t, "def", d.Got)
+}
+
+func TestFirstByteDiffCapsContextAtSixteenBytes(t *testing.T) {
+	want := bytes.Repeat([]byte("x"), 40)
+	got := bytes.Repeat([]byte("x"), 40)
+	got[0] = 'y'
+
+	d, ok := firstByteDiff(want, got)
+	require.True(t, ok)
+	require.Equal(t, 0, d.Offset)
+	require.Len(t, d.Want, 16)
+	require.Len(t, d.Got, 16)
+	require.Equal(t, bytes.Repeat([]byte("x"), 16), []byte(d.Want))
+	require.Equal(t, append([]byte("y"), bytes.Repeat([]byte("x"), 15)...), []byte(d.Got))
+}
+
+func TestFirstByteDiffContextStopsAtInputEnd(t *testing.T) {
+	d, ok := firstByteDiff([]byte("0123456789abcdefghij"), []byte("0123456789abcdefghXj"))
+	require.True(t, ok)
+	require.Equal(t, 18, d.Offset)
+	require.Equal(t, "ij", d.Want)
+	require.Equal(t, "Xj", d.Got)
+}
+
+func TestFirstByteDiffComparesBytesNotText(t *testing.T) {
+	want := []byte{0x00, 0xff, 0xfe, 0x80}
+	got := []byte{0x00, 0xff, 0xfd, 0x80}
+
+	d, ok := firstByteDiff(want, got)
+	require.True(t, ok)
+	require.Equal(t, 2, d.Offset)
+	require.Equal(t, string([]byte{0xfe, 0x80}), d.Want)
+	require.Equal(t, string([]byte{0xfd, 0x80}), d.Got)
+}
+
+func TestFirstByteDiffKeepsWhitespace(t *testing.T) {
+	d, ok := firstByteDiff([]byte("abc def"), []byte("abc\tdef"))
+	require.True(t, ok)
+	require.Equal(t, 3, d.Offset)
+	require.Equal(t, " def", d.Want)
+	require.Equal(t, "\tdef", d.Got)
+}
