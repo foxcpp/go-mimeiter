@@ -972,3 +972,69 @@ func TestFirstByteDiffKeepsWhitespace(t *testing.T) {
 	require.Equal(t, " def", d.Want)
 	require.Equal(t, "\tdef", d.Got)
 }
+
+// TestWriteParityEmittersAgreeOnNestedMultipart pins that both emitters descend
+// into a multipart nested inside a multipart part, so their output agrees on a
+// message whose bodies are all framing or leaf content.
+func TestWriteParityEmittersAgreeOnNestedMultipart(t *testing.T) {
+	msg := []byte("Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\nContent-Type: multipart/alternative; boundary=i\r\n\r\n--i\r\nContent-Type: text/plain\r\n\r\ninner\r\n--i--\r\n--o--\r\n")
+
+	a, err := iterToWriter(msg)
+	require.NoError(t, err)
+	b, err := baselineToWriter(msg)
+	require.NoError(t, err)
+	require.Equal(t, string(b), string(a))
+}
+
+func TestWriteParity(t *testing.T) {
+	if *corpusFlag == "" {
+		t.Skip("set -mimeiter.corpus to a message file or a directory of *.eml files to compare the parsers")
+	}
+
+	files, sizeSkipped := corpusFiles(t, *corpusFlag)
+
+	var (
+		agree, bothRejected, oneSided int
+		differing                     []string
+	)
+
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("mimeiter: corpus %s: %v", file, err)
+		}
+
+		iterOut, iterErr := iterToWriter(data)
+		baseOut, baseErr := baselineToWriter(data)
+
+		switch {
+		case iterErr != nil && baseErr != nil:
+			bothRejected++
+
+		case iterErr != nil:
+			oneSided++
+			t.Errorf("%s: iter errored, baseline wrote %d bytes: %v", file, len(baseOut), iterErr)
+
+		case baseErr != nil:
+			oneSided++
+			t.Errorf("%s: baseline errored, iter wrote %d bytes: %v", file, len(iterOut), baseErr)
+
+		default:
+			diff, ok := firstByteDiff(iterOut, baseOut)
+			if !ok {
+				agree++
+				continue
+			}
+			differing = append(differing, fmt.Sprintf("%s: first difference at offset %d (iter %d bytes, baseline %d bytes): iter=%q baseline=%q",
+				file, diff.Offset, len(iterOut), len(baseOut), diff.Want, diff.Got))
+			t.Errorf("%s: output differs at offset %d (iter %d bytes, baseline %d bytes)",
+				file, diff.Offset, len(iterOut), len(baseOut))
+		}
+	}
+
+	t.Logf("write parity: checked=%d size-skipped=%d agreeing=%d both-rejected=%d one-sided-errors=%d differing=%d",
+		len(files), sizeSkipped, agree, bothRejected, oneSided, len(differing))
+	for _, d := range differing {
+		t.Logf("write parity: %s", d)
+	}
+}
