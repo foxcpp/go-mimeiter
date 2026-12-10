@@ -1019,3 +1019,24 @@ func TestNestingLimitRejects(t *testing.T) {
 	require.Equal(t, "inner body line\r\n--inner--\r\n", string(body))
 	require.Equal(t, before+int64(len(body)), iter.Offset())
 }
+
+func TestResetLinesDiscardsPartialLine(t *testing.T) {
+	iter, err := New(strings.NewReader("x\r\ny"))
+	require.NoError(t, err)
+
+	buf := make([]byte, 1)
+	read := func() {
+		n, readErr := iter.Read(buf)
+		require.NoError(t, readErr)
+		require.Equal(t, 1, n)
+	}
+
+	read() // 'x'
+	read() // '\r' -- the line ending is now half consumed
+	require.Equal(t, 0, iter.Lines())
+
+	iter.ResetLines()
+
+	read() // '\n'
+	require.Equal(t, 0, iter.Lines(), "a CRLF begun before ResetLines must not count after it")
+}

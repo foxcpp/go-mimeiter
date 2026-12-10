@@ -376,9 +376,12 @@ func (iter *Iter) Lines() int {
 	return iter.lines
 }
 
-// ResetLines resets the line counter without touching the byte offset.
+// ResetLines resets the line counter without touching the byte offset. A CRLF
+// whose '\r' was already consumed is discarded with the counter, so a '\n' that
+// follows the reset does not count a line for a pair that began before it.
 func (iter *Iter) ResetLines() {
 	iter.lines = 0
+	iter.pendingCR = false
 }
 
 // ReadHeader reads and parses one header block at the current position.
