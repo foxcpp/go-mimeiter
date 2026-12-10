@@ -148,6 +148,7 @@ const (
 	sectionEpilogue
 )
 
+// frameState is one open multipart frame.
 type frameState struct {
 	boundary string
 	depth    int
@@ -157,9 +158,6 @@ type frameState struct {
 	// line break before the delimiter is either absent or already consumed as
 	// framing, and is cleared by the first byte emitted or discarded.
 	allowBare bool
-	// hdrDone reports that the current section's header block was already
-	// claimed by ReadHeader.
-	hdrDone bool
 }
 
 // Iter reads a MIME tree from an io.Reader.
@@ -187,9 +185,6 @@ type Iter struct {
 	hdrScratch   []byte
 	delimScratch []byte
 
-	// rootHdrDone reports that ReadHeader already claimed the root header
-	// block. Framed sections track the same flag on their frameState.
-	rootHdrDone bool
 	// hdrValid reports that hdrScratch holds the last header block read and may
 	// be returned by RawHeader.
 	hdrValid bool
@@ -272,7 +267,6 @@ func (iter *Iter) Reset(r io.Reader) error {
 	iter.lines = 0
 	iter.pendingCR = false
 	iter.frames = iter.frames[:0]
-	iter.rootHdrDone = false
 	iter.hdrValid = false
 	return nil
 }
@@ -387,27 +381,27 @@ func (iter *Iter) ResetLines() {
 	iter.lines = 0
 }
 
-// ReadHeader reads and parses the current section's header block.
+// ReadHeader reads and parses one header block at the current position.
 //
 // The block is accumulated incrementally into iterator-owned storage and parsed
 // from a throwaway reader, so every consumed byte is counted by Offset and Lines
 // and the input reader is never handed to textproto.
 //
 // A block ends at a blank line, at a delimiter at the start of a line (an empty
-// header; the delimiter stays unconsumed for NextPart) or at EOF. Body bytes are
-// never consumed, and a section may be read without calling ReadHeader.
+// header; the delimiter stays unconsumed for NextPart) or at EOF.
 //
-// It returns ErrInvalidState when the section's header block was already read,
-// ErrHeaderTooLong when the block exceeds WithMaxHeaderSize and
+// ReadHeader may be called repeatedly: each call starts a new block where the
+// previous one ended. This is how an embedded message is read, as a second
+// header block followed by its body inside the current section; the iterator
+// cannot tell the two blocks apart, so a call where body bytes live consumes
+// them as a header block. Deciding that a second block follows belongs to the
+// caller, who knows the content type. A section may be read without calling
+// ReadHeader at all.
+//
+// It returns ErrHeaderTooLong when the block exceeds WithMaxHeaderSize and
 // ErrDelimiterTooLong when a delimiter candidate at a header position exceeds
 // WithMaxDelimiterLineSize.
 func (iter *Iter) ReadHeader() (textproto.Header, error) {
-	if iter.hdrClaimed() {
-		return textproto.Header{}, ErrInvalidState
-	}
-	// The block is claimed even when reading it fails, so a retry cannot resume
-	// in its middle.
-	iter.markHdrClaimed()
 	iter.hdrValid = false
 	iter.hdrScratch = iter.hdrScratch[:0]
 
@@ -458,32 +452,15 @@ func (iter *Iter) parseHeader() (textproto.Header, error) {
 //
 // Line endings are left as they appeared in the input and folded lines stay
 // folded, so the result reproduces the source bytes rather than the normalised
-// form textproto.WriteHeader would produce. The slice aliases iterator-owned
-// storage: it is valid until the next NextPart or Reset and is nil before the
-// first ReadHeader call.
+// form textproto.WriteHeader would produce. Each ReadHeader replaces the block,
+// so the most recent call is what RawHeader holds. The slice aliases
+// iterator-owned storage: it is valid until the next ReadHeader, NextPart or
+// Reset and is nil before the first ReadHeader call.
 func (iter *Iter) RawHeader() []byte {
 	if !iter.hdrValid {
 		return nil
 	}
 	return iter.hdrScratch
-}
-
-// hdrClaimed reports whether the current section's header block was already
-// read.
-func (iter *Iter) hdrClaimed() bool {
-	if n := len(iter.frames); n > 0 {
-		return iter.frames[n-1].hdrDone
-	}
-	return iter.rootHdrDone
-}
-
-// markHdrClaimed records that the current section's header block was read.
-func (iter *Iter) markHdrClaimed() {
-	if n := len(iter.frames); n > 0 {
-		iter.frames[n-1].hdrDone = true
-		return
-	}
-	iter.rootHdrDone = true
 }
 
 // headerDelimiter reports whether a delimiter that ends the current section
@@ -662,7 +639,6 @@ func (iter *Iter) NextPart() (PartBegin, error) {
 		f.section = sectionEpilogue
 	}
 	f.allowBare = true
-	f.hdrDone = false
 	iter.hdrValid = false
 	return PartBegin{
 		Final:           kind == delimFinal,

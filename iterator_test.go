@@ -712,17 +712,6 @@ func TestZeroLengthHeader(t *testing.T) {
 	require.True(t, begin.Final)
 }
 
-func TestTwoReadHeadersRejected(t *testing.T) {
-	iter, err := New(strings.NewReader("A: v\r\n\r\nbody"))
-	require.NoError(t, err)
-
-	_, err = iter.ReadHeader()
-	require.NoError(t, err)
-
-	_, err = iter.ReadHeader()
-	require.ErrorIs(t, err, ErrInvalidState)
-}
-
 func TestHeaderOffsetExact(t *testing.T) {
 	const header = "A: v\r\nB: w\r\n\r\n"
 	iter, err := New(strings.NewReader(header + "body"))
@@ -836,4 +825,197 @@ func TestLinesIndependentOfChunkSize(t *testing.T) {
 	require.Equal(t, linesBulk, linesByte)
 	require.Equal(t, int64(len(input)), offByte)
 	require.Equal(t, bytes.Count([]byte(input), []byte("\r\n")), linesByte)
+}
+
+// embeddedInput nests a multipart/alternative inside a message/rfc822 part of an
+// outer multipart/mixed. It is a Go literal so every framing byte is visible: the
+// inner message is another header block followed by another body, both bounded by
+// the enclosing outer delimiter.
+const embeddedInput = "--outer\r\n" +
+	"Content-Type: message/rfc822\r\n" +
+	"\r\n" +
+	"Content-Type: multipart/alternative; boundary=\"inner\"\r\n" +
+	"\r\n" +
+	"--inner\r\n" +
+	"Content-Type: text/plain\r\n" +
+	"\r\n" +
+	"plain body" +
+	"\r\n--inner\r\n" +
+	"Content-Type: text/html\r\n" +
+	"\r\n" +
+	"<p>html body</p>" +
+	"\r\n--inner--\r\n" +
+	"\r\n--outer--\r\n" +
+	"outer epilogue\r\n"
+
+func TestEmbeddedRFC822Multipart(t *testing.T) {
+	iter, err := New(strings.NewReader(embeddedInput))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("outer"))
+
+	begin, err := iter.NextPart()
+	require.NoError(t, err)
+	require.False(t, begin.Final)
+	framing := append([]byte(nil), begin.RawDelimiter...)
+
+	outerHdr, err := iter.ReadHeader()
+	require.NoError(t, err)
+	require.Contains(t, outerHdr.Get("Content-Type"), "message/rfc822")
+	outerBlock := append([]byte(nil), iter.RawHeader()...)
+	require.NotEmpty(t, outerBlock)
+	offAfterOuter := iter.Offset()
+
+	// The message/rfc822 body begins with another header block. A second
+	// ReadHeader reads it from the same section, where the previous block ended.
+	innerHdr, err := iter.ReadHeader()
+	require.NoError(t, err)
+	require.Contains(t, innerHdr.Get("Content-Type"), "multipart/alternative")
+	innerBlock := append([]byte(nil), iter.RawHeader()...)
+	require.NotEqual(t, outerBlock, innerBlock, "RawHeader must hold the inner block")
+	require.Equal(t, offAfterOuter, iter.Offset()-int64(len(innerBlock)),
+		"inner header block starts exactly where the outer one ended")
+	require.Equal(t, int64(len(framing))+int64(len(outerBlock))+int64(len(innerBlock)), iter.Offset())
+
+	require.NoError(t, iter.EnterMultipart("inner"))
+
+	begin, err = iter.NextPart()
+	require.NoError(t, err)
+	require.False(t, begin.Final)
+
+	partHdr, err := iter.ReadHeader()
+	require.NoError(t, err)
+	require.Equal(t, "text/plain", partHdr.Get("Content-Type"))
+
+	body, err := io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Equal(t, "plain body", string(body))
+
+	begin, err = iter.NextPart()
+	require.NoError(t, err)
+	require.False(t, begin.Final)
+
+	partHdr, err = iter.ReadHeader()
+	require.NoError(t, err)
+	require.Equal(t, "text/html", partHdr.Get("Content-Type"))
+
+	body, err = io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Equal(t, "<p>html body</p>", string(body))
+
+	begin, err = iter.NextPart()
+	require.NoError(t, err)
+	require.True(t, begin.Final)
+
+	epilogue, err := io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Empty(t, epilogue)
+	require.NoError(t, iter.ExitMultipart())
+
+	// The outer part resumes after the inner multipart and ends at its own
+	// close-delimiter.
+	begin, err = iter.NextPart()
+	require.NoError(t, err)
+	require.True(t, begin.Final)
+
+	epilogue, err = io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Equal(t, "outer epilogue\r\n", string(epilogue))
+	require.NoError(t, iter.ExitMultipart())
+
+	require.Equal(t, int64(len(embeddedInput)), iter.Offset())
+	require.Equal(t, bytes.Count([]byte(embeddedInput), []byte("\r\n")), iter.Lines())
+}
+
+func TestEmbeddedRFC822Reconstruction(t *testing.T) {
+	iter, err := New(strings.NewReader(embeddedInput))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("outer"))
+
+	var got bytes.Buffer
+	writeFraming := func(begin PartBegin) {
+		got.Write(append([]byte(nil), begin.RawDelimiter...))
+	}
+	writeHeader := func() {
+		got.Write(append([]byte(nil), iter.RawHeader()...))
+	}
+	writeBody := func() {
+		b, err := io.ReadAll(iter)
+		require.NoError(t, err)
+		got.Write(b)
+	}
+
+	begin, err := iter.NextPart()
+	require.NoError(t, err)
+	writeFraming(begin)
+
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+	writeHeader()
+
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+	writeHeader()
+
+	require.NoError(t, iter.EnterMultipart("inner"))
+
+	begin, err = iter.NextPart()
+	require.NoError(t, err)
+	require.False(t, begin.Final)
+	writeFraming(begin)
+	writeBody()
+
+	begin, err = iter.NextPart()
+	require.NoError(t, err)
+	require.False(t, begin.Final)
+	writeFraming(begin)
+	writeBody()
+
+	begin, err = iter.NextPart()
+	require.NoError(t, err)
+	require.True(t, begin.Final)
+	writeFraming(begin)
+	writeBody()
+
+	require.NoError(t, iter.ExitMultipart())
+
+	begin, err = iter.NextPart()
+	require.NoError(t, err)
+	require.True(t, begin.Final)
+	writeFraming(begin)
+	writeBody()
+
+	require.NoError(t, iter.ExitMultipart())
+
+	require.Equal(t, embeddedInput, got.String())
+}
+
+func TestNestingLimitRejects(t *testing.T) {
+	const input = "--outer\r\n" +
+		"Content-Type: message/rfc822\r\n" +
+		"\r\n" +
+		"Content-Type: multipart/alternative; boundary=\"inner\"\r\n" +
+		"\r\n" +
+		"inner body line\r\n" +
+		"--inner--\r\n" +
+		"\r\n--outer--\r\n"
+
+	iter, err := New(strings.NewReader(input), WithMaxNesting(1))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("outer"))
+
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+
+	require.ErrorIs(t, iter.EnterMultipart("inner"), ErrTooDeepMultipart)
+
+	// A rejected EnterMultipart leaves the current section readable.
+	before := iter.Offset()
+	body, err := io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Equal(t, "inner body line\r\n--inner--\r\n", string(body))
+	require.Equal(t, before+int64(len(body)), iter.Offset())
 }
