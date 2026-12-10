@@ -734,3 +734,106 @@ func TestHeaderOffsetExact(t *testing.T) {
 	require.Equal(t, 3, iter.Lines())
 	require.Len(t, iter.RawHeader(), int(iter.Offset()))
 }
+
+func TestAccountingViaDiscardedBody(t *testing.T) {
+	const input = "\r\n--b\r\n\r\nline1\r\nline2\r\nline3\r\n--b--\r\nEPI\r\n"
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+	require.Equal(t, int64(0), iter.Offset())
+
+	require.NoError(t, iter.EnterMultipart("b"))
+	require.NoError(t, iter.ExitMultipart())
+
+	// EnterMultipart + ExitMultipart discard prologue, every part and the
+	// epilogue through EOF, so every byte of input is consumed.
+	require.Equal(t, int64(len(input)), iter.Offset())
+	require.Equal(t, bytes.Count([]byte(input), []byte("\r\n")), iter.Lines())
+}
+
+func TestResetLinesPreservesOffset(t *testing.T) {
+	iter, err := New(strings.NewReader("A: v\r\nB: w\r\n\r\n"))
+	require.NoError(t, err)
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+	before := iter.Offset()
+	iter.ResetLines()
+	require.Equal(t, 0, iter.Lines())
+	require.Equal(t, before, iter.Offset())
+}
+
+// TestAccountingDuringRead pins that the counters advance for every byte the
+// streaming path emits, one byte at a time, including a CRLF pair split across
+// two Read calls, and that a lone LF is not counted as a line.
+func TestAccountingDuringRead(t *testing.T) {
+	const body = "L1\r\nL2\nL3\r\nL4"
+	const input = "--b\r\n\r\n" + body + "\r\n--b--\r\n"
+
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	begin, err := iter.NextPart()
+	require.NoError(t, err)
+	require.False(t, begin.Final)
+
+	framing := append([]byte(nil), begin.RawDelimiter...)
+	consumed := append([]byte(nil), framing...)
+	require.Equal(t, int64(len(consumed)), iter.Offset())
+	require.Equal(t, bytes.Count(consumed, []byte("\r\n")), iter.Lines())
+
+	var one [1]byte
+	for {
+		n, readErr := iter.Read(one[:])
+		if n > 0 {
+			consumed = append(consumed, one[0])
+			require.Equal(t, int64(len(consumed)), iter.Offset())
+			require.Equal(t, bytes.Count(consumed, []byte("\r\n")), iter.Lines())
+		}
+		if readErr == io.EOF {
+			break
+		}
+		require.NoError(t, readErr)
+	}
+
+	// The blank line that ended the empty header surfaces as section bytes.
+	require.Equal(t, "\r\n"+body, string(consumed[len(framing):]))
+
+	begin, err = iter.NextPart()
+	require.NoError(t, err)
+	require.True(t, begin.Final)
+	require.Equal(t, int64(len(input)), iter.Offset())
+	require.Equal(t, bytes.Count([]byte(input), []byte("\r\n")), iter.Lines())
+}
+
+// TestLinesIndependentOfChunkSize pins that Lines and Offset do not depend on how
+// the input is split into Read calls: CRLF pairs straddling a read boundary are
+// still counted, and a trailing lone CR is not a line.
+func TestLinesIndependentOfChunkSize(t *testing.T) {
+	const input = "a\r\nb\r\nc\r\nd\r"
+
+	readAll := func(chunk int) (offset int64, lines int) {
+		iter, err := New(strings.NewReader(input))
+		require.NoError(t, err)
+
+		buf := make([]byte, chunk)
+		var got bytes.Buffer
+		for {
+			n, readErr := iter.Read(buf)
+			got.Write(buf[:n])
+			if readErr == io.EOF {
+				break
+			}
+			require.NoError(t, readErr)
+		}
+		require.Equal(t, input, got.String())
+		return iter.Offset(), iter.Lines()
+	}
+
+	offBulk, linesBulk := readAll(len(input))
+	offByte, linesByte := readAll(1)
+
+	require.Equal(t, offBulk, offByte)
+	require.Equal(t, linesBulk, linesByte)
+	require.Equal(t, int64(len(input)), offByte)
+	require.Equal(t, bytes.Count([]byte(input), []byte("\r\n")), linesByte)
+}

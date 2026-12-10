@@ -175,6 +175,9 @@ type Iter struct {
 	r        *bufio.Reader
 	offset   int64
 	lines    int
+	// pendingCR reports that the last consumed byte was '\r'. A '\n' at the
+	// start of the next chunk then completes a CRLF pair split across calls.
+	pendingCR bool
 
 	maxNesting           int
 	maxHeaderSize        int
@@ -267,6 +270,7 @@ func (iter *Iter) Reset(r io.Reader) error {
 
 	iter.offset = 0
 	iter.lines = 0
+	iter.pendingCR = false
 	iter.frames = iter.frames[:0]
 	iter.rootHdrDone = false
 	iter.hdrValid = false
@@ -781,10 +785,23 @@ func (iter *Iter) Boundary() string {
 // crlf is the byte sequence counted by Lines.
 var crlf = []byte("\r\n")
 
-// consume accounts for p having been read from the input.
+// consume accounts for p having been read from the input. CRLF pairs are counted
+// even when the '\r' and '\n' land in different calls. An empty p leaves the
+// pending flag untouched.
 func (iter *Iter) consume(p []byte) {
 	iter.offset += int64(len(p))
-	iter.lines += bytes.Count(p, crlf)
+	if len(p) == 0 {
+		return
+	}
+
+	start := 0
+	if iter.pendingCR && p[0] == '\n' {
+		iter.lines++
+		start = 1
+	}
+	iter.lines += bytes.Count(p[start:], crlf)
+
+	iter.pendingCR = p[len(p)-1] == '\r'
 }
 
 // delimStatus is the outcome of classifying a single delimiter candidate.
