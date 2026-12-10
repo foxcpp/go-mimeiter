@@ -1038,3 +1038,159 @@ func TestWriteParity(t *testing.T) {
 		t.Logf("write parity: %s", d)
 	}
 }
+
+func TestRebuildIterReproducesEpilogue(t *testing.T) {
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nx\r\n--b--\r\n\r\n")
+
+	got, err := rebuildIter(msg)
+	require.NoError(t, err)
+	require.Equal(t, string(msg), string(got))
+}
+
+func TestRebuildIterReproducesPaddedDelimiter(t *testing.T) {
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b  \r\n\r\nx\r\n--b-- \r\n")
+
+	got, err := rebuildIter(msg)
+	require.NoError(t, err)
+	require.Equal(t, string(msg), string(got))
+}
+
+// rebuildIter reconstructs data from the spans Iter reports, in message order:
+// the root header, then, per multipart frame, its prologue, each part delimiter,
+// the part header and body, and the epilogue. Every span is appended as it is
+// consumed, so an input whose every section is drained is reproduced byte for
+// byte.
+//
+// A section that NextPart discards unread is never reported and is absent from
+// the result. A library panic is returned as an error.
+func rebuildIter(data []byte, opts ...Option) (out []byte, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			out, err = nil, fmt.Errorf("panic: %v", p)
+		}
+	}()
+
+	iter, err := New(bytes.NewReader(data), opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	hdr, err := iter.ReadHeader()
+	if err != nil {
+		return nil, err
+	}
+	return rebuildBody(append(out, iter.RawHeader()...), iter, hdr)
+}
+
+// rebuildBody appends the body of the entity whose header is hdr, reading it
+// from iter at the iterator's current position. A message/rfc822 or
+// message/global body is another header block followed by another body.
+func rebuildBody(out []byte, iter *Iter, hdr textproto.Header) ([]byte, error) {
+	_, params, kind := classifyType(hdr.Get("Content-Type"))
+
+	switch kind {
+	case kindMultipart:
+		return rebuildMultipart(out, iter, params["boundary"])
+
+	case kindEmbedded:
+		inner, err := iter.ReadHeader()
+		if err != nil {
+			return nil, err
+		}
+		return rebuildBody(append(out, iter.RawHeader()...), iter, inner)
+	}
+
+	body, err := io.ReadAll(iter)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, body...), nil
+}
+
+// rebuildMultipart appends the multipart frame introduced by boundary and exits
+// it. RawDelimiter and RawHeader are scratch slices, so each is appended to out
+// before the next call that invalidates it. The boundary comes from the
+// Content-Type parameter, never from Iter.Boundary.
+func rebuildMultipart(out []byte, iter *Iter, boundary string) ([]byte, error) {
+	if err := iter.EnterMultipart(boundary); err != nil {
+		return nil, err
+	}
+
+	prologue, err := io.ReadAll(iter)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, prologue...)
+
+	for {
+		begin, err := iter.NextPart()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, begin.RawDelimiter...)
+		if begin.Final {
+			break
+		}
+
+		partHdr, err := iter.ReadHeader()
+		if err != nil {
+			return nil, err
+		}
+		out, err = rebuildBody(append(out, iter.RawHeader()...), iter, partHdr)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	epilogue, err := io.ReadAll(iter)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, epilogue...)
+
+	return out, iter.ExitMultipart()
+}
+
+func TestReconstruction(t *testing.T) {
+	if *corpusFlag == "" {
+		t.Skip("set -mimeiter.corpus to a message file or a directory of *.eml files to reconstruct from Iter spans")
+	}
+
+	files, sizeSkipped := corpusFiles(t, *corpusFlag)
+
+	var (
+		exact, rebuildErrors int
+		differing            []string
+	)
+
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("mimeiter: corpus %s: %v", file, err)
+		}
+
+		got, err := rebuildIter(data)
+		if err != nil {
+			rebuildErrors++
+			t.Errorf("%s: rebuild error: %v", file, err)
+			continue
+		}
+
+		diff, ok := firstByteDiff(data, got)
+		if !ok {
+			exact++
+			continue
+		}
+
+		detail := fmt.Sprintf("first difference at offset %d (original %d bytes, rebuilt %d bytes): want=original %q got=rebuilt %q",
+			diff.Offset, len(data), len(got), diff.Want, diff.Got)
+		t.Errorf("%s: reconstruction differs: %s", file, detail)
+		differing = append(differing, file+": "+detail)
+	}
+
+	t.Logf("reconstruction: checked=%d size-skipped=%d exact=%d rebuild-errors=%d reconstruction-mismatches=%d",
+		len(files), sizeSkipped, exact, rebuildErrors, len(differing))
+	for _, d := range differing {
+		t.Logf("reconstruction: %s", d)
+	}
+}
