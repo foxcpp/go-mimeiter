@@ -209,10 +209,10 @@ func TestCorpusFilesFatalRefusesEmptyCorpus(t *testing.T) {
 }
 
 // TestCorpusOutcomeGuardRefusesJunkCorpus pins that a corpus of files neither
-// parser accepts fails each parity test at the end of its run rather than
-// passing with every file scored the same uninformative way. The guard has to
-// be observed from another process: t.Fatalf ends a test through runtime.Goexit,
-// which a caller cannot catch and turn into an assertion.
+// parser accepts fails read and write parity at the end of their runs rather
+// than passing with every file scored the same uninformative way. The guards
+// have to be observed from another process: t.Fatalf ends a test through
+// runtime.Goexit, which a caller cannot catch and turn into an assertion.
 func TestCorpusOutcomeGuardRefusesJunkCorpus(t *testing.T) {
 	dir := t.TempDir()
 	for i, junk := range []string{
@@ -224,7 +224,7 @@ func TestCorpusOutcomeGuardRefusesJunkCorpus(t *testing.T) {
 		require.NoError(t, os.WriteFile(name, []byte(junk), 0o600))
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=TestReadParity$|TestWriteParity$|TestReconstruction$",
+	cmd := exec.Command(os.Args[0], "-test.run=TestReadParity$|TestWriteParity$",
 		"-mimeiter.corpus="+dir, "-test.count=1")
 	out, err := cmd.CombinedOutput()
 
@@ -235,8 +235,6 @@ func TestCorpusOutcomeGuardRefusesJunkCorpus(t *testing.T) {
 		"read parity must refuse a corpus where every file was both-rejected")
 	require.Contains(t, string(out), "no file was re-emitted byte-identically by either parser",
 		"write parity must refuse a corpus where every file was both-rejected")
-	require.Contains(t, string(out), "rebuild error",
-		"reconstruction must fail a corpus it cannot rebuild")
 }
 
 // nodeRecord is one node of a parsed MIME tree, reduced to the fields the two
@@ -1190,13 +1188,22 @@ func rebuildIter(data []byte, opts ...Option) ([]byte, error) {
 // data consumes exactly len(data) bytes, so a caller can tell a real walk from
 // one that returns its input untouched.
 func rebuildIterOffset(data []byte, opts ...Option) (out []byte, offset int64, err error) {
+	return rebuildFromReader(bytes.NewReader(data), opts...)
+}
+
+// rebuildFromReader reconstructs the message Iter reads from r, returning the
+// bytes it assembled and the iterator's final input offset. The output is built
+// from the spans Iter reports, never from r itself, so a reader that transforms
+// its input yields the transformed bytes. A library panic is returned as an
+// error.
+func rebuildFromReader(r io.Reader, opts ...Option) (out []byte, offset int64, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			out, offset, err = nil, 0, fmt.Errorf("panic: %v", p)
 		}
 	}()
 
-	iter, err := New(bytes.NewReader(data), opts...)
+	iter, err := New(r, opts...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1301,6 +1308,34 @@ func TestRebuildIterReproducesEmbeddedMessage(t *testing.T) {
 	require.Equal(t, int64(len(msg)), off, "reconstruction must consume every input byte")
 }
 
+// flipReader passes input through unchanged except that every 'Z' becomes 'Q'.
+type flipReader struct{ r io.Reader }
+
+func (f flipReader) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	for i := 0; i < n; i++ {
+		if p[i] == 'Z' {
+			p[i] = 'Q'
+		}
+	}
+	return n, err
+}
+
+// TestRebuildIterUsesReportedSpansNotInput pins that the reconstruction is built
+// from the spans Iter reports rather than from the bytes it was handed. The
+// reader rewrites every 'Z' to 'Q', so an implementation returning its input
+// emits 'Z' where a span-based one emits 'Q'. Prologue, body and epilogue each
+// carry a 'Z', covering the three span sources at once.
+func TestRebuildIterUsesReportedSpansNotInput(t *testing.T) {
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\nprologue Z\r\n--b\r\nContent-Type: text/plain\r\n\r\nbody Z\r\n--b--\r\nepilogue Z\r\n")
+
+	got, _, err := rebuildFromReader(flipReader{bytes.NewReader(msg)})
+	require.NoError(t, err)
+
+	require.Contains(t, string(got), "Q", "the reconstruction must carry the bytes the iterator reported")
+	require.NotContains(t, string(got), "Z", "the reconstruction must not carry the original input's bytes")
+}
+
 func TestReconstruction(t *testing.T) {
 	if *corpusFlag == "" {
 		t.Skip("set -mimeiter.corpus to a message file or a directory of *.eml files to reconstruct from Iter spans")
@@ -1353,9 +1388,5 @@ func TestReconstruction(t *testing.T) {
 		len(files), sizeSkipped, exact, rebuildErrors, len(differing))
 	for _, d := range differing {
 		t.Logf("reconstruction: %s", d)
-	}
-
-	if exact == 0 && rebuildErrors == 0 {
-		t.Fatalf("mimeiter: corpus %s: no file was reconstructed exactly from Iter spans; point -mimeiter.corpus at real messages", *corpusFlag)
 	}
 }

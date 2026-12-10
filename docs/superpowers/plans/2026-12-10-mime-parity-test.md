@@ -49,7 +49,7 @@ Divergence classes confirmed synthetically on malformed input (documented, **not
 | Condition | `go-message` | `go-mimeiter` |
 |---|---|---|
 | close-delimiter + junk (`--b--junk`) | error `expecting a new Part` | accepted as final |
-| `--boundary-x` | error `multipart: unexpected line in Next()` | body bytes |
+| `--boundary-x` | error `multipart: expecting a new Part; got line "--b-x\r\n"` | body bytes |
 | truncated multipart | `multipart: NextPart: EOF` | `ErrTruncatedMultipart` |
 | zero-length part header (`--b\r\n--b--`) | `malformed MIME header line` | empty header, valid part |
 | bare-LF final delimiter | `expecting a new Part` | accepted |
