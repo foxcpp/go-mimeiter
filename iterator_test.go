@@ -152,7 +152,36 @@ func testMultipart(t *testing.T, r io.Reader, onlyNewlines bool) {
 
 func TestShortBufferRejected(t *testing.T) {
 	short := bufio.NewReaderSize(strings.NewReader("x"), MinBufferSize-1)
-	_, err := New(short)
+	_, err := New(short, WithMaxDelimiterLineSize(MinBufferSize))
+	require.ErrorIs(t, err, ErrInvalidLimit)
+}
+
+// TestLimitAboveDefaultBuffer pins that WithMaxDelimiterLineSize is not silently
+// capped: a limit larger than DefaultBufferSize must be honoured, which means
+// an iterator-owned buffer grows to cover it.
+func TestLimitAboveDefaultBuffer(t *testing.T) {
+	const limit = 4 * DefaultBufferSize
+	pad := strings.Repeat(" ", limit-5)
+	input := "--b" + pad + "\r\nbody\r\n--b--\r\n"
+
+	iter, err := New(strings.NewReader(input), WithMaxDelimiterLineSize(limit))
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, iter.readerView().Size(), limit)
+
+	body, kind, raw, err := scanStep(t, iter, "b", true)
+	require.NoError(t, err)
+	require.Empty(t, body)
+	require.Equal(t, delimPart, kind)
+	require.Equal(t, "--b"+pad+"\r\n", string(raw))
+}
+
+// TestBorrowedBufferBelowLimitRejected pins the other half of the contract: a
+// caller buffer smaller than the configured limit cannot classify a legal
+// delimiter, so it is rejected rather than silently narrowing the limit.
+func TestBorrowedBufferBelowLimitRejected(t *testing.T) {
+	const limit = 2 * DefaultBufferSize
+	br := bufio.NewReaderSize(strings.NewReader("x"), DefaultBufferSize)
+	_, err := New(br, WithMaxDelimiterLineSize(limit))
 	require.ErrorIs(t, err, ErrInvalidLimit)
 }
 
@@ -200,8 +229,11 @@ func TestDelimiterLineLimitBelowBufferFloorRejected(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidLimit)
 }
 
+// TestBufferSizeCoversMaxRetention pins the progress guarantee: a candidate that
+// spans a refill is retained up to maxRetention bytes, so the classification
+// window must leave at least one further byte to advance on.
 func TestBufferSizeCoversMaxRetention(t *testing.T) {
-	require.Equal(t, maxRetention+1, MinBufferSize)
+	require.Greater(t, MinBufferSize, maxRetention)
 }
 
 // scanStep drives the scanner without the public API. It repeatedly asks for a
@@ -355,8 +387,10 @@ func TestDelimiterFinalAtEOF(t *testing.T) {
 func TestDelimiterAtMaxBoundaryAcrossRefill(t *testing.T) {
 	b := strings.Repeat("z", maxBoundaryLen)
 	input := "--" + b + "\r\n\r\nx\r\n--" + b + "--\r\n"
+	// The classification window is the delimiter-line limit, and the buffer must
+	// cover that window, so a minimal buffer is paired with a minimal limit.
 	reader := bufio.NewReaderSize(&chunkReader{data: input}, MinBufferSize)
-	iter, err := New(reader)
+	iter, err := New(reader, WithMaxDelimiterLineSize(MinBufferSize))
 	require.NoError(t, err)
 
 	body, kind, raw, err := scanStep(t, iter, b, true)

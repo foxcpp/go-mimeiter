@@ -13,13 +13,16 @@ import (
 const (
 	maxBoundaryLen = 70
 
-	// MinBufferSize is the exact decision window for a maximal close-delimiter:
-	// "\r\n" + "--" + 70-byte boundary + "--". A scratch buffer this large can
-	// always classify a complete candidate.
-	MinBufferSize = len("\r\n--") + maxBoundaryLen + len("--")
+	// MinBufferSize is the longest legal delimiter line: CRLF, "--", a maximal
+	// boundary, "--", and a terminating CRLF. It is both the floor for
+	// WithMaxDelimiterLineSize and the smallest buffer a delimiter can be
+	// classified from, so a maximal close-delimiter is always accepted and always
+	// visible inside one peek.
+	MinBufferSize = len("\r\n--") + maxBoundaryLen + len("--\r\n")
 
 	// maxRetention is what must be kept when a candidate is not yet classifiable:
-	// everything except the byte that would complete the window.
+	// the newline, dashes and boundary prefix, plus the byte that decides how the
+	// line continues.
 	maxRetention = len("\r\n--") + maxBoundaryLen + 1
 )
 
@@ -109,9 +112,12 @@ func WithMaxHeaderSize(maxSize int) Option {
 
 // WithMaxDelimiterLineSize sets the maximum length of a whole delimiter line,
 // including leading newline, dashes, boundary, transport padding and terminator.
-// Values below MinBufferSize make New, NewFromPool or Reset return
-// ErrInvalidLimit. Exceeding the limit makes iteration return
-// ErrDelimiterTooLong.
+//
+// The limit also sizes the buffer used to classify a delimiter: an
+// iterator-owned buffer grows to at least maxSize, and a caller-supplied
+// *bufio.Reader smaller than maxSize makes New, NewFromPool or Reset return
+// ErrInvalidLimit. Values below MinBufferSize are rejected for the same reason.
+// Exceeding the limit makes iteration return ErrDelimiterTooLong.
 func WithMaxDelimiterLineSize(maxSize int) Option {
 	return func(iter *Iter) {
 		iter.maxDelimiterLineSize = maxSize
@@ -171,10 +177,10 @@ func NewFromPool(r io.Reader, opts ...Option) (*Iter, error) {
 
 // New creates an Iter reading a MIME tree from r.
 //
-// If r is a *bufio.Reader with Size() >= MinBufferSize, it is read from
-// directly and left otherwise untouched; otherwise r is wrapped in an
-// iterator-owned reader. Options customize the iterator limits; reasonably safe
-// defaults are used when none are given.
+// If r is a *bufio.Reader at least as large as the delimiter-line limit, it is
+// read from directly and left otherwise untouched; otherwise r is wrapped in an
+// iterator-owned reader sized to that limit. Options customize the iterator
+// limits; reasonably safe defaults are used when none are given.
 func New(r io.Reader, opts ...Option) (*Iter, error) {
 	iter := &Iter{}
 	if err := iter.init(r, opts...); err != nil {
@@ -205,21 +211,26 @@ func (iter *Iter) init(r io.Reader, opts ...Option) error {
 // A caller-supplied *bufio.Reader of sufficient size is read from directly but
 // is never Reset, so the caller's buffered bytes and source stay intact. Later
 // Reset calls with a plain io.Reader use the iterator's own buffer instead.
+//
+// A delimiter is classified from the peek window, and Peek cannot see past the
+// buffer, so the buffer must cover the whole delimiter-line limit: an owned
+// buffer grows to at least maxDelimiterLineSize, and a borrowed one smaller than
+// that is rejected.
 func (iter *Iter) Reset(r io.Reader) error {
 	if iter.maxDelimiterLineSize < MinBufferSize {
 		return ErrInvalidLimit
 	}
 
 	if br, ok := r.(*bufio.Reader); ok {
-		if br.Size() < MinBufferSize {
+		if br.Size() < iter.maxDelimiterLineSize {
 			return ErrInvalidLimit
 		}
 		iter.borrowed = br
 		iter.r = br
 	} else {
 		iter.borrowed = nil
-		if iter.owned == nil {
-			iter.owned = bufio.NewReaderSize(r, DefaultBufferSize)
+		if iter.owned == nil || iter.owned.Size() < iter.maxDelimiterLineSize {
+			iter.owned = bufio.NewReaderSize(r, iter.maxDelimiterLineSize)
 		} else {
 			iter.owned.Reset(r)
 		}
@@ -443,20 +454,13 @@ func classifyDelimiter(buf []byte, dash string, limit int, atEOF bool) (delimKin
 }
 
 // delimiterWindow is the number of bytes inspected at once when classifying a
-// delimiter. It is the input buffer size, capped by the configured delimiter
-// line limit: an undecided candidate can never be longer than the limit, and
-// looking further would accept a line the limit is meant to reject. Both
-// operands are at least MinBufferSize, so the window always covers a maximal
-// unpadded candidate.
+// delimiter. Reset guarantees the input buffer is at least maxDelimiterLineSize
+// bytes, so the whole delimiter line limit is always visible in one peek.
 //
-// A padded delimiter whose line exceeds this window cannot be classified and is
-// reported as ErrDelimiterTooLong; with the default buffer and limit that means
-// padding up to DefaultBufferSize is handled.
+// Looking further than the limit would accept a line the limit is meant to
+// reject, and looking less would classify a legal padded delimiter as body.
 func (iter *Iter) delimiterWindow() int {
-	if iter.maxDelimiterLineSize < iter.r.Size() {
-		return iter.maxDelimiterLineSize
-	}
-	return iter.r.Size()
+	return iter.maxDelimiterLineSize
 }
 
 // retainedSuffix returns the length of the longest suffix of buf that could be
