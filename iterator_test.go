@@ -1040,3 +1040,124 @@ func TestResetLinesDiscardsPartialLine(t *testing.T) {
 	read() // '\n'
 	require.Equal(t, 0, iter.Lines(), "a CRLF begun before ResetLines must not count after it")
 }
+
+// TestTruncatedMultipartReported pins that a part body cut off by EOF inside a
+// frame that never produced its close-delimiter is reported rather than silently
+// ended: the available bytes are delivered first, then the error.
+func TestTruncatedMultipartReported(t *testing.T) {
+	iter, err := New(strings.NewReader("--b\r\n\r\npartial body"))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+
+	got, err := io.ReadAll(iter)
+	require.Equal(t, "\r\npartial body", string(got))
+	require.ErrorIs(t, err, ErrTruncatedMultipart)
+}
+
+// TestRootBodyEOFIsPlain pins that EOF outside any multipart frame is an ordinary
+// end of the body, not truncation.
+func TestRootBodyEOFIsPlain(t *testing.T) {
+	iter, err := New(strings.NewReader("body only"))
+	require.NoError(t, err)
+
+	got, err := io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Equal(t, "body only", string(got))
+}
+
+// TestTruncatedMultipartNextPart pins that advancing past a part whose frame
+// never produced its close-delimiter reports truncation.
+func TestTruncatedMultipartNextPart(t *testing.T) {
+	iter, err := New(strings.NewReader("--b\r\n\r\npartial body"))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+
+	_, err = iter.NextPart()
+	require.ErrorIs(t, err, ErrTruncatedMultipart)
+}
+
+// TestTruncatedMultipartExitMultipart pins that finishing an unclosed frame
+// reports truncation while still popping the frame, so the iterator stays usable.
+func TestTruncatedMultipartExitMultipart(t *testing.T) {
+	iter, err := New(strings.NewReader("--b\r\n\r\npartial body"))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+
+	require.ErrorIs(t, iter.ExitMultipart(), ErrTruncatedMultipart)
+	require.Empty(t, iter.frames, "the unclosed frame is popped even when truncation is reported")
+}
+
+// TestTruncatedOuterFrameDetected pins that a cleanly closed inner multipart does
+// not mask an enclosing frame that ends without its own close-delimiter.
+func TestTruncatedOuterFrameDetected(t *testing.T) {
+	const input = "--outer\r\n" +
+		"Content-Type: message/rfc822\r\n" +
+		"\r\n" +
+		"Content-Type: multipart/alternative; boundary=\"inner\"\r\n" +
+		"\r\n" +
+		"--inner\r\n" +
+		"\r\n" +
+		"inner body\r\n" +
+		"--inner--\r\n"
+
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("outer"))
+
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+
+	require.NoError(t, iter.EnterMultipart("inner"))
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+
+	body, err := io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Equal(t, "inner body", string(body))
+
+	begin, err := iter.NextPart()
+	require.NoError(t, err)
+	require.True(t, begin.Final)
+
+	// The inner multipart closed, so its own exit is clean. The enclosing frame
+	// never produced a close-delimiter and is the one that reports truncation.
+	require.NoError(t, iter.ExitMultipart())
+
+	_, err = io.ReadAll(iter)
+	require.ErrorIs(t, err, ErrTruncatedMultipart)
+	require.ErrorIs(t, iter.ExitMultipart(), ErrTruncatedMultipart)
+}
+
+// TestTruncatedErrorIsSticky pins that repeated reads after truncation keep
+// reporting the same error instead of oscillating back to io.EOF.
+func TestTruncatedErrorIsSticky(t *testing.T) {
+	iter, err := New(strings.NewReader("--b\r\n\r\npartial body"))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+
+	_, err = io.ReadAll(iter)
+	require.ErrorIs(t, err, ErrTruncatedMultipart)
+
+	_, err = iter.Read(make([]byte, 4))
+	require.ErrorIs(t, err, ErrTruncatedMultipart)
+	_, err = iter.Read(make([]byte, 4))
+	require.ErrorIs(t, err, ErrTruncatedMultipart)
+}

@@ -281,6 +281,11 @@ func (iter *Iter) Free() {
 
 // Read reads body bytes of the current section. It returns io.EOF at a section
 // end, leaving the delimiter that ends the section unconsumed for NextPart.
+//
+// A section bounded by a frame's delimiter cannot end at EOF: when the input is
+// exhausted before that delimiter, every available byte is emitted and the
+// following call returns ErrTruncatedMultipart. The root body and the outermost
+// epilogue are unbounded and end with plain io.EOF.
 func (iter *Iter) Read(p []byte) (n int, err error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -300,10 +305,10 @@ func (iter *Iter) Read(p []byte) (n int, err error) {
 		bodyLen, kind, scanErr := iter.scanDelimiter(boundary, f.allowBare)
 		if scanErr != nil {
 			if scanErr == io.EOF {
-				// TODO(Task 7): report ErrTruncatedMultipart after emitting the
-				// available bytes.
+				// The section is bounded by a frame delimiter, so exhausting the
+				// input here means the frame never closed.
 				if written == 0 {
-					return 0, io.EOF
+					return 0, ErrTruncatedMultipart
 				}
 				return written, nil
 			}
@@ -627,7 +632,9 @@ func (iter *Iter) NextPart() (PartBegin, error) {
 		return PartBegin{}, ErrInvalidState
 	}
 	if err := iter.discardSection(f, f.boundary); err != nil {
-		// TODO(Task 7): report ErrTruncatedMultipart for io.EOF.
+		if err == io.EOF {
+			return PartBegin{}, ErrTruncatedMultipart
+		}
 		return PartBegin{}, err
 	}
 
@@ -651,7 +658,8 @@ func (iter *Iter) NextPart() (PartBegin, error) {
 }
 
 // ExitMultipart finishes the current multipart frame, discarding unread bytes.
-// The frame is popped even when the input ends without a close-delimiter.
+// The frame is popped even when the input ends without a close-delimiter, so the
+// iterator stays usable; that case is reported as ErrTruncatedMultipart.
 //
 // ExitMultipart returns ErrInvalidState when no frame is open.
 func (iter *Iter) ExitMultipart() error {
@@ -659,13 +667,13 @@ func (iter *Iter) ExitMultipart() error {
 		return ErrInvalidState
 	}
 
+	truncated := false
 	f := &iter.frames[len(iter.frames)-1]
 	for f.section != sectionEpilogue {
 		if err := iter.discardSection(f, f.boundary); err != nil {
 			if err == io.EOF {
-				// TODO(Task 7): report ErrTruncatedMultipart.
-				iter.popFrame()
-				return nil
+				truncated = true
+				break
 			}
 			return err
 		}
@@ -681,16 +689,21 @@ func (iter *Iter) ExitMultipart() error {
 		f.allowBare = true
 	}
 
-	boundary, bounded := iter.sectionBoundary(f)
-	if bounded {
-		if err := iter.discardSection(f, boundary); err != nil && err != io.EOF {
+	if !truncated {
+		boundary, bounded := iter.sectionBoundary(f)
+		if bounded {
+			if err := iter.discardSection(f, boundary); err != nil && err != io.EOF {
+				return err
+			}
+		} else if err := iter.drainRaw(); err != nil {
 			return err
 		}
-	} else if err := iter.drainRaw(); err != nil {
-		return err
 	}
 
 	iter.popFrame()
+	if truncated {
+		return ErrTruncatedMultipart
+	}
 	return nil
 }
 
