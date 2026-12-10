@@ -119,6 +119,36 @@ innerBoundary := boundaryOf(innerHdr)
 err = iter.EnterMultipart(innerBoundary)
 ```
 
+## Performance
+
+`BenchmarkMultipart` and `BenchmarkMultipartBaseline` measure the same work
+against `go-message/textproto`, with the baseline given the most favourable
+setup available: one `bufio.Reader` handed to `NewMultipartReader` with no extra
+per-nesting-level wrapper, and none of the offset, line-count or framing work
+the iterator performs unconditionally.
+
+On a 1 MiB single-part multipart body (Go 1.26, linux/amd64):
+
+| | ns/op | MB/s | allocs/op |
+|---|---|---|---|
+| `go-message/textproto` | 245 000 | 4 280 | 32 |
+| `go-mimeiter` | 59 100 | 17 742 | 30 |
+| `go-mimeiter`, body skipped | 50 400 | 20 825 | 30 |
+
+Roughly 4× the throughput for the same output, and that ratio holds when the
+copy buffer is varied from 4 KiB to 1 MiB, so it is not an artifact of `io.Copy`
+buffer sizing. The cause is in `partReader.Read`: it re-scans buffered content
+on each call and returns at most one buffer window, where the iterator hands
+buffered bytes straight to the caller.
+
+Tree-walking overhead is a tie: on a deeply nested message with small parts both
+run at about 11.8 µs, the iterator with 64 allocations against 72. The
+advantage is in streaming body bytes, not in navigating structure.
+
+```sh
+go test ./ -run '^$' -bench 'Multipart' -benchmem
+```
+
 ## Behaviour worth knowing
 
 **`Lines()` counts CRLF.** LF-only input reports zero lines while `Offset()`
