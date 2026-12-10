@@ -181,10 +181,11 @@ func onePartMultipart(bodySize int) string {
 // drainOnePart walks one part, reads its body through Read to its end, then
 // advances past the close-delimiter.
 func drainOnePart(input string) error {
-	iter, err := New(strings.NewReader(input))
+	iter, err := NewFromPool(strings.NewReader(input))
 	if err != nil {
 		return err
 	}
+	defer iter.Free()
 
 	if _, err := iter.ReadHeader(); err != nil {
 		return err
@@ -220,10 +221,11 @@ func drainOnePart(input string) error {
 // skipOnePart reads the single part header and lets NextPart discard the body
 // without it ever reaching Read.
 func skipOnePart(input string) error {
-	iter, err := New(strings.NewReader(input))
+	iter, err := NewFromPool(strings.NewReader(input))
 	if err != nil {
 		return err
 	}
+	defer iter.Free()
 
 	if _, err := iter.ReadHeader(); err != nil {
 		return err

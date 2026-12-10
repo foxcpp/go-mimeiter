@@ -61,7 +61,7 @@ func BenchmarkDeepNested(b *testing.B) {
 		b.SetBytes(int64(len(deep)))
 
 		for i := 0; i < b.N; i++ {
-			iter, err := New(strings.NewReader(deep))
+			iter, err := NewFromPool(strings.NewReader(deep))
 			if err != nil {
 				b.Fatalf("new: %v", err)
 			}
@@ -70,6 +70,7 @@ func BenchmarkDeepNested(b *testing.B) {
 				b.Fatalf("read root header: %v", err)
 			}
 			benchBody(b, iter, hdr)
+			iter.Free()
 		}
 	})
 
@@ -91,7 +92,7 @@ func BenchmarkDeepNested(b *testing.B) {
 		b.SetBytes(int64(len(deep8)))
 
 		for i := 0; i < b.N; i++ {
-			iter, err := New(strings.NewReader(deep8), WithMaxNesting(8))
+			iter, err := NewFromPool(strings.NewReader(deep8), WithMaxNesting(8))
 			if err != nil {
 				b.Fatalf("new: %v", err)
 			}
@@ -100,6 +101,7 @@ func BenchmarkDeepNested(b *testing.B) {
 				b.Fatalf("read root header: %v", err)
 			}
 			benchBody(b, iter, hdr)
+			iter.Free()
 		}
 	})
 
@@ -140,7 +142,7 @@ func TestDeepNestedAgreesWithBaseline(t *testing.T) {
 func countDeepIterParts(t *testing.T, input string, opts ...Option) int {
 	t.Helper()
 
-	iter, err := New(strings.NewReader(input), opts...)
+	iter, err := NewFromPool(strings.NewReader(input), opts...)
 	if err != nil {
 		t.Fatalf("new: %v", err)
 	}

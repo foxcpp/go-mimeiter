@@ -52,8 +52,11 @@ const (
 )
 
 var iterPool = sync.Pool{
-	New: func() interface{} {
-		return &Iter{}
+	New: func() any {
+		return &Iter{
+			frames:     make([]frameState, 0, 4),
+			hdrScratch: make([]byte, 0, 16*1024),
+		}
 	},
 }
 
@@ -208,7 +211,10 @@ func NewFromPool(r io.Reader, opts ...Option) (*Iter, error) {
 // iterator-owned reader sized to that limit. Options customize the iterator
 // limits; reasonably safe defaults are used when none are given.
 func New(r io.Reader, opts ...Option) (*Iter, error) {
-	iter := &Iter{}
+	iter := &Iter{
+		frames:     make([]frameState, 0, 4),
+		hdrScratch: make([]byte, 0, 16*1024),
+	}
 	if err := iter.init(r, opts...); err != nil {
 		return nil, err
 	}

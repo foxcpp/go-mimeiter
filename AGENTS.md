@@ -75,14 +75,11 @@ Go directive is `go 1.26`. Only runtime dependency is `go-message` (v0.18.2);
 
 The parity tests compare against `go-message/textproto`, but the two are allowed
 to differ on malformed input (e.g. junk after a close-delimiter, zero-length part
-headers, truncated frames). These differences are specified and catalogued in
-`docs/parity-corpus-report.md` — do not "fix" the iterator to match
-`go-message`'s errors. There is no allowance table or per-file allowlist: any
-divergence on well-formed input fails the run.
+headers, truncated frames).
 
 ## Benchmarking
 
-`BenchmarkMultipart` and `BenchmarkMultipartBaseline` (and `BenchmarkDeepNested`
+`BenchmarkMultipart` and `BenchmarkBaselineMultipart` (and `BenchmarkDeepNested`
 in `bench_deep_test.go`) compare this package against `go-message`. README has
 the current numbers; re-run the benchmark commands above rather than trusting
 prose.

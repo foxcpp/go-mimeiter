@@ -19,8 +19,7 @@ import (
 //   - go-message gets the most favourable setup available to it. It is handed a
 //     single bufio.Reader and allocates at most one more per multipart level.
 //     NewMultipartReader always creates its own buffer and offers no way to
-//     supply one, so this is the floor; maddy-storage currently adds a further
-//     buffer per level by wrapping each part, which this baseline does not do.
+//     supply one, so this is the floor;
 //   - The iterator does strictly more work per byte: it maintains a byte offset,
 //     a CRLF line count, and the verbatim framing spans (prologue, delimiters,
 //     epilogue) that the baseline discards entirely. Equal timing would
@@ -74,15 +73,14 @@ func benchGoMessageBody(b *testing.B, reader *bufio.Reader, hdr textproto.Header
 			b.Fatalf("next part: %v", err)
 		}
 
-		// A nested buffer per level is what the baseline's API forces; maddy
-		// does the same, so this is the shape consumers actually pay for.
+		// A nested buffer per level is what the baseline's API forces;
 		benchGoMessageBody(b, bufio.NewReader(part), part.Header, skip)
 	}
 }
 
-// BenchmarkMultipartBaseline mirrors the three BenchmarkMultipart cases using
+// BenchmarkBaselineMultipart mirrors the three BenchmarkMultipart cases using
 // the go-message/textproto reader.
-func BenchmarkMultipartBaseline(b *testing.B) {
+func BenchmarkBaselineMultipart(b *testing.B) {
 	large := onePartMultipart(1 << 20)
 
 	b.Run("nested", func(b *testing.B) {
@@ -150,7 +148,7 @@ func TestBaselineAgreesWithIterator(t *testing.T) {
 func countIterMessage(t *testing.T, input string) int {
 	t.Helper()
 
-	iter, err := New(strings.NewReader(input))
+	iter, err := NewFromPool(strings.NewReader(input))
 	if err != nil {
 		t.Fatalf("new: %v", err)
 	}
@@ -166,7 +164,7 @@ func countIterMessage(t *testing.T, input string) int {
 func countIterBody(t *testing.T, input, boundary string) int {
 	t.Helper()
 
-	iter, err := New(strings.NewReader(input))
+	iter, err := NewFromPool(strings.NewReader(input))
 	if err != nil {
 		t.Fatalf("new: %v", err)
 	}

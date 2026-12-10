@@ -79,7 +79,7 @@ func BenchmarkMultipart(b *testing.B) {
 		b.SetBytes(int64(len(nestedInput)))
 
 		for i := 0; i < b.N; i++ {
-			iter, err := New(strings.NewReader(nestedInput))
+			iter, err := NewFromPool(strings.NewReader(nestedInput))
 			if err != nil {
 				b.Fatalf("new: %v", err)
 			}
@@ -88,6 +88,7 @@ func BenchmarkMultipart(b *testing.B) {
 				b.Fatalf("read root header: %v", err)
 			}
 			benchBody(b, iter, hdr)
+			iter.Free()
 		}
 	})
 
