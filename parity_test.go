@@ -1151,6 +1151,25 @@ func rebuildMultipart(out []byte, iter *Iter, boundary string) ([]byte, error) {
 	return out, iter.ExitMultipart()
 }
 
+func TestRebuildIterFailsOnTruncatedMultipart(t *testing.T) {
+	// No close-delimiter: the frame never closes, so the epilogue drain reports
+	// a truncated multipart instead of returning the input unchanged.
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nx\r\n")
+
+	got, err := rebuildIter(msg)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrTruncatedMultipart)
+	require.Nil(t, got)
+}
+
+func TestRebuildIterReproducesEmbeddedMessage(t *testing.T) {
+	msg := []byte("Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\nContent-Type: multipart/alternative; boundary=i\r\n\r\n--i\r\nContent-Type: text/plain\r\n\r\nnested\r\n--i--\r\n--o--\r\n")
+
+	got, err := rebuildIter(msg)
+	require.NoError(t, err)
+	require.Equal(t, string(msg), string(got))
+}
+
 func TestReconstruction(t *testing.T) {
 	if *corpusFlag == "" {
 		t.Skip("set -mimeiter.corpus to a message file or a directory of *.eml files to reconstruct from Iter spans")
