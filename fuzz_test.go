@@ -157,11 +157,8 @@ func (w *fuzzWalk) multipartFrame() {
 		return
 	}
 	// XXX: ExitMultipart consumes close-delimiters through the same path as
-	// NextPart, so it overwrites the delimiter scratch even though
-	// PartBegin.RawDelimiter documents validity "until the next NextPart or
-	// Reset". The documented lifetime is narrower than the observed one; this
-	// case is pinned here and the divergence is not treated as an accumulation
-	// defect.
+	// NextPart, so it overwrites the delimiter scratch. See the lifetime note on
+	// PartBegin.RawDelimiter.
 	_ = w.iter.ExitMultipart()
 	w.after(fuzzScratchHeader | fuzzScratchDelimiter)
 }

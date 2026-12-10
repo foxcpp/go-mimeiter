@@ -129,8 +129,8 @@ type PartBegin struct {
 	// Final reports that a close-delimiter was consumed; the next Read yields
 	// epilogue or enclosing-body bytes.
 	Final bool
-	// RawDelimiter is every byte consumed as framing. It is valid until the next
-	// NextPart or Reset.
+	// RawDelimiter is every byte consumed as framing. It is a scratch slice,
+	// valid until the next NextPart, ExitMultipart, ReadHeader or Reset.
 	RawDelimiter []byte
 	// DelimiterOffset is the input offset of RawDelimiter[0].
 	DelimiterOffset int64
