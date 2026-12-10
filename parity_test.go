@@ -411,3 +411,151 @@ func baselineBody(r io.Reader, hdr textproto.Header, path string, depth int, out
 		*out = append(*out, rec)
 	}
 }
+
+func TestCompareReadReportsDivergence(t *testing.T) {
+	// A close-delimiter followed by junk is a documented divergence: go-message
+	// rejects it, Iter accepts it as the close-delimiter and treats "junk" as
+	// epilogue. Both parsers therefore yield different record counts.
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b--junk\r\n")
+
+	res := compareRead("inline-divergent", msg)
+	require.NotEmpty(t, res.Differences)
+	require.Contains(t, strings.Join(res.Differences, "\n"), "record count")
+}
+
+func TestCompareReadAgreesOnValidMessage(t *testing.T) {
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b--\r\n")
+
+	res := compareRead("inline-ok", msg)
+	require.Empty(t, res.Differences)
+	require.Equal(t, res.Base, res.Iter)
+}
+
+// parityResult is the outcome of comparing both parsers over one message.
+// Base and Iter hold the number of records each walk produced; a side that
+// rejected the message outright contributes zero records. Differences holds one
+// rendering per mismatched position, in walk order. Err is set only when exactly
+// one side rejected the message at its root; both sides rejecting is agreement
+// and leaves every field at its zero value apart from Name.
+type parityResult struct {
+	Name        string
+	Base, Iter  int
+	Differences []string
+	Err         string
+}
+
+// compareRead walks data with both parsers and pairs the resulting records
+// positionally. A differing record count is reported before the positional
+// walk, so a structural mismatch is never reduced to a silent tail of unmatched
+// records.
+func compareRead(name string, data []byte) parityResult {
+	res := parityResult{Name: name}
+
+	base := walkBaseline(data)
+	baseErr := baselineRootFailure(base)
+	if baseErr != "" {
+		base = nil
+	}
+
+	iter, iterErr := walkIter(data)
+
+	switch {
+	case baseErr != "" && iterErr != nil:
+		return res
+
+	case baseErr != "":
+		res.Err = "baseline: " + baseErr
+		res.Iter = len(iter)
+		return res
+
+	case iterErr != nil:
+		res.Err = "iter: " + iterErr.Error()
+		res.Base = len(base)
+		return res
+	}
+
+	res.Base, res.Iter = len(base), len(iter)
+	if res.Base != res.Iter {
+		res.Differences = append(res.Differences, fmt.Sprintf("record count: base=%d iter=%d", res.Base, res.Iter))
+	}
+
+	for i := 0; i < res.Base && i < res.Iter; i++ {
+		if b, it := oneLine(base[i]), oneLine(iter[i]); b != it {
+			res.Differences = append(res.Differences, fmt.Sprintf("node %d: base=%s | iter=%s", i, b, it))
+		}
+	}
+	return res
+}
+
+// baselineRootFailure reports the error of a baseline walk whose root did not
+// parse. Such a walk yields a single record: the root at depth one carrying the
+// error. A parsed tree always holds at least the root record, so an error-free
+// single record is a root leaf, not a failure.
+func baselineRootFailure(recs []nodeRecord) string {
+	if len(recs) == 1 && recs[0].Path == "0" && recs[0].Depth == 1 && recs[0].Err != "" {
+		return recs[0].Err
+	}
+	return ""
+}
+
+// parityDiffDumpLimit bounds how many differences one file contributes to the
+// log; the count of hidden differences is still reported.
+const parityDiffDumpLimit = 20
+
+func TestReadParity(t *testing.T) {
+	if *corpusFlag == "" {
+		t.Skip("set -mimeiter.corpus to a message file or a directory of *.eml files to compare the parsers")
+	}
+
+	files, sizeSkipped := corpusFiles(t, *corpusFlag)
+
+	var (
+		agree, bothRejected, oneSided int
+		differing                     []parityResult
+	)
+
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("mimeiter: corpus %s: %v", file, err)
+		}
+
+		res := compareRead(file, data)
+		switch {
+		case res.Err != "":
+			oneSided++
+			t.Errorf("%s: %s", res.Name, res.Err)
+		case len(res.Differences) > 0:
+			differing = append(differing, res)
+			t.Errorf("%s: %d differences (base=%d iter=%d), first: %s",
+				res.Name, len(res.Differences), res.Base, res.Iter, res.Differences[0])
+		case res.Base == 0 && res.Iter == 0:
+			bothRejected++
+		default:
+			agree++
+		}
+	}
+
+	for _, res := range differing {
+		shown, hidden := res.Differences, 0
+		if len(shown) > parityDiffDumpLimit {
+			shown, hidden = shown[:parityDiffDumpLimit], len(shown)-parityDiffDumpLimit
+		}
+		for _, d := range shown {
+			t.Logf("%s: %s", res.Name, d)
+		}
+		if hidden > 0 {
+			t.Logf("%s: truncated, %d more differences not shown", res.Name, hidden)
+		}
+	}
+
+	total := 0
+	for _, res := range differing {
+		total += len(res.Differences)
+	}
+	t.Logf("read parity: checked=%d size-skipped=%d agreeing=%d both-rejected=%d one-sided-errors=%d differing=%d differences=%d",
+		len(files), sizeSkipped, agree, bothRejected, oneSided, len(differing), total)
+	for _, res := range differing {
+		t.Logf("read parity: %s: %d differences", res.Name, len(res.Differences))
+	}
+}
