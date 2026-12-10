@@ -3,6 +3,7 @@ package mimeiter
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"mime"
 	"strings"
@@ -164,6 +165,146 @@ func testMultipart(t *testing.T, r io.Reader, onlyNewlines bool) {
 	require.True(t, begin.Final)
 
 	require.NoError(t, iter.ExitMultipart())
+}
+
+// onePartMultipart builds a root multipart/mixed message holding a single
+// text/plain part whose body is bodySize bytes.
+func onePartMultipart(bodySize int) string {
+	return "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n" +
+		"--b\r\n" +
+		"Content-Type: text/plain\r\n" +
+		"\r\n" +
+		strings.Repeat("x", bodySize) +
+		"\r\n--b--\r\n"
+}
+
+// drainOnePart walks one part, reads its body through Read to its end, then
+// advances past the close-delimiter.
+func drainOnePart(input string) error {
+	iter, err := New(strings.NewReader(input))
+	if err != nil {
+		return err
+	}
+
+	if _, err := iter.ReadHeader(); err != nil {
+		return err
+	}
+	if err := iter.EnterMultipart("b"); err != nil {
+		return err
+	}
+
+	begin, err := iter.NextPart()
+	if err != nil {
+		return err
+	}
+	if begin.Final {
+		return errors.New("close-delimiter before the single part")
+	}
+	if _, err := iter.ReadHeader(); err != nil {
+		return err
+	}
+	if _, err := io.Copy(io.Discard, iter); err != nil {
+		return err
+	}
+
+	begin, err = iter.NextPart()
+	if err != nil {
+		return err
+	}
+	if !begin.Final {
+		return errors.New("missing close-delimiter after the single part")
+	}
+	return iter.ExitMultipart()
+}
+
+// skipOnePart reads the single part header and lets NextPart discard the body
+// without it ever reaching Read.
+func skipOnePart(input string) error {
+	iter, err := New(strings.NewReader(input))
+	if err != nil {
+		return err
+	}
+
+	if _, err := iter.ReadHeader(); err != nil {
+		return err
+	}
+	if err := iter.EnterMultipart("b"); err != nil {
+		return err
+	}
+
+	begin, err := iter.NextPart()
+	if err != nil {
+		return err
+	}
+	if begin.Final {
+		return errors.New("close-delimiter before the single part")
+	}
+	if _, err := iter.ReadHeader(); err != nil {
+		return err
+	}
+
+	// The unread body is discarded here rather than streamed out.
+	begin, err = iter.NextPart()
+	if err != nil {
+		return err
+	}
+	if !begin.Final {
+		return errors.New("missing close-delimiter after the single part")
+	}
+	return iter.ExitMultipart()
+}
+
+// allocSlack is the growth allowed between a 1 KiB body and a 1 MiB body. The
+// streaming path allocates only the iterator, its buffer, the header scratch and
+// the parsed header, so the two sizes measure equal; the slack absorbs run-to-run
+// noise from the allocation counter without admitting a per-byte or per-chunk
+// allocation, which would add hundreds of allocations for a thousandfold body.
+const allocSlack = 2
+
+// TestStreamingAllocsIndependentOfBodySize pins that draining a body does not
+// accumulate it: a thousandfold larger body must not cost proportionally more
+// allocations.
+func TestStreamingAllocsIndependentOfBodySize(t *testing.T) {
+	small := onePartMultipart(1 << 10)
+	large := onePartMultipart(1 << 20)
+
+	measure := func(input string) float64 {
+		return testing.AllocsPerRun(10, func() {
+			if err := drainOnePart(input); err != nil {
+				t.Fatalf("drain: %v", err)
+			}
+		})
+	}
+
+	smallAllocs := measure(small)
+	largeAllocs := measure(large)
+	t.Logf("streaming allocations: 1 KiB body = %.0f, 1 MiB body = %.0f", smallAllocs, largeAllocs)
+
+	require.LessOrEqual(t, largeAllocs, smallAllocs+allocSlack,
+		"draining a 1 MiB body must not allocate more than a 1 KiB body plus slack")
+}
+
+// TestSkippingAllocsIndependentOfBodySize pins that NextPart discards an unread
+// body without buffering it: skipping a thousandfold larger body must not cost
+// proportionally more allocations.
+func TestSkippingAllocsIndependentOfBodySize(t *testing.T) {
+	small := onePartMultipart(1 << 10)
+	large := onePartMultipart(1 << 20)
+
+	measure := func(input string) float64 {
+		return testing.AllocsPerRun(10, func() {
+			if err := skipOnePart(input); err != nil {
+				t.Fatalf("skip: %v", err)
+			}
+		})
+	}
+
+	smallAllocs := measure(small)
+	largeAllocs := measure(large)
+	t.Logf("skipping allocations: 1 KiB body = %.0f, 1 MiB body = %.0f", smallAllocs, largeAllocs)
+
+	require.LessOrEqual(t, largeAllocs, smallAllocs+allocSlack,
+		"skipping a 1 MiB body must not allocate more than skipping a 1 KiB body plus slack")
 }
 
 func TestShortBufferRejected(t *testing.T) {
