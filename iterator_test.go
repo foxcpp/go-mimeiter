@@ -64,10 +64,24 @@ func TestMultipartOnlyNewlines(t *testing.T) {
 	testMultipart(t, bodyReader, true)
 }
 
-//func TestMultipartSlowInput(t *testing.T) {
-//	bodyReader := strings.NewReader(testMultipartBody("\r\n"))
-//	testMultipart(t, &slowReader{bodyReader}, false)
-//}
+func TestMultipartSlowInput(t *testing.T) {
+	bodyReader := strings.NewReader(testMultipartBody("\r\n"))
+	testMultipart(t, &slowReader{bodyReader}, false)
+}
+
+// slowReader delivers at most one input byte per Read, forcing the delimiter
+// scanner to rebuild every candidate across many buffer refills.
+type slowReader struct {
+	r io.Reader
+}
+
+func (r *slowReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n, err := r.r.Read(p[:1])
+	return n, err
+}
 
 func testMultipart(t *testing.T, r io.Reader, onlyNewlines bool) {
 	t.Parallel()
@@ -224,6 +238,25 @@ func TestFreeReleasesAdoptedReader(t *testing.T) {
 	require.NoError(t, err)
 	require.NotSame(t, caller, other.readerView())
 	other.Free()
+}
+
+// TestFreeDropsOversizedBuffer pins that a buffer grown for a raised
+// delimiter-line limit is not retained by the pool: it is dropped so the next
+// Reset allocates at its own size, while a default-sized buffer is kept.
+func TestFreeDropsOversizedBuffer(t *testing.T) {
+	const limit = 2 * DefaultBufferSize
+
+	iter, err := NewFromPool(strings.NewReader("x"), WithMaxDelimiterLineSize(limit))
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, iter.owned.Size(), limit)
+	iter.Free()
+	require.Nil(t, iter.owned)
+
+	iter, err = NewFromPool(strings.NewReader("x"))
+	require.NoError(t, err)
+	require.NotNil(t, iter.owned)
+	iter.Free()
+	require.NotNil(t, iter.owned, "a default-sized buffer is reused by the pool")
 }
 
 func TestDelimiterLineLimitBelowBufferFloorRejected(t *testing.T) {

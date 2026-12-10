@@ -151,7 +151,6 @@ const (
 // frameState is one open multipart frame.
 type frameState struct {
 	boundary string
-	depth    int
 	section  section
 	// allowBare reports that a delimiter may begin at the current position
 	// without a preceding line break. It holds at a section start, where the
@@ -273,7 +272,15 @@ func (iter *Iter) Reset(r io.Reader) error {
 
 // Free returns the Iter to the package-level pool. It does not affect the
 // underlying io.Reader.
+//
+// An owned buffer larger than DefaultBufferSize is dropped rather than pooled,
+// so a message that raised WithMaxDelimiterLineSize does not keep its larger
+// buffer alive for later messages. The next Reset allocates a buffer sized to
+// its own limit.
 func (iter *Iter) Free() {
+	if iter.owned != nil && iter.owned.Size() > DefaultBufferSize {
+		iter.owned = nil
+	}
 	iter.borrowed = nil
 	iter.r = nil
 	iterPool.Put(iter)
@@ -609,7 +616,6 @@ func (iter *Iter) EnterMultipart(boundary string) error {
 	}
 	iter.frames = append(iter.frames, frameState{
 		boundary:  boundary,
-		depth:     len(iter.frames) + 1,
 		section:   sectionPrologue,
 		allowBare: true,
 	})
@@ -726,6 +732,14 @@ func (iter *Iter) discardSection(f *frameState, boundary string) error {
 		bodyLen, kind, err := iter.scanDelimiter(boundary, f.allowBare)
 		if err != nil {
 			return err
+		}
+
+		// Progress invariant: a scan either consumes body bytes or reports a
+		// delimiter. A non-EOF peek never yields zero bytes and a candidate is
+		// retained until it can be classified, so an iteration that does neither
+		// would spin forever. Report the broken invariant instead.
+		if bodyLen == 0 && kind == delimNone {
+			return ErrInvalidState
 		}
 
 		if bodyLen > 0 {
