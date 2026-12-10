@@ -628,12 +628,12 @@ git commit --no-gpg-sign -m "docs: record parity results for the tdwg-lit corpus
 
 - [ ] **Step 1: Run the small-file pass**
 
-Run: `go test ./ -run 'TestReadParity|TestWriteParity|TestReconstruction' -count=1 -timeout 60m -v -mimeiter.corpus=/home/foxcpp/TestData/Inbox.split`
-Expected: PASS. `-timeout 60m` is required; the default 10m fires on 7667 files / 639 MB.
+Run: `go test ./ -run 'TestReadParity|TestWriteParity|TestReconstruction' -count=1 -timeout 5m -v -mimeiter.corpus=/home/foxcpp/TestData/Inbox.split`
+Expected: PASS. Both parity tests together take about 4 seconds on this corpus (7667 files, 639 MB) — the timeout is defensive only.
 
 - [ ] **Step 2: Run with the oversized-file flag**
 
-Run: `go test ./ -run 'TestReconstruction' -count=1 -timeout 60m -v -mimeiter.corpus=/home/foxcpp/TestData/Inbox.split -mimeiter.corpus.all`
+Run: `go test ./ -run 'TestReconstruction' -count=1 -timeout 5m -v -mimeiter.corpus=/home/foxcpp/TestData/Inbox.split -mimeiter.corpus.all`
 Record whether the files up to 29 MiB reconstruct exactly.
 
 - [ ] **Step 3: Re-run any failing file alone**
