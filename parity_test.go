@@ -175,6 +175,125 @@ func TestWalkBaselineSimpleMultipart(t *testing.T) {
 	require.Empty(t, got[1].Err)
 }
 
+func TestWalkIterMatchesBaselineOnPlainMultipart(t *testing.T) {
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b\r\nContent-Type: text/plain\r\n\r\ntwo\r\n--b--\r\n")
+
+	base := walkBaseline(msg)
+	got, err := walkIter(msg)
+	require.NoError(t, err)
+
+	require.Len(t, got, len(base))
+	for i := range base {
+		require.Equal(t, oneLine(base[i]), oneLine(got[i]))
+	}
+}
+
+// walkIter parses data with Iter and returns records in the same shape as
+// walkBaseline. A root-level failure is returned as an error, since there is no
+// record to attach it to; every deeper failure becomes an Err on its node.
+func walkIter(data []byte, opts ...Option) ([]nodeRecord, error) {
+	iter, err := New(bytes.NewReader(data), opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	var out []nodeRecord
+	hdr, err := iter.ReadHeader()
+	if err != nil {
+		return nil, err
+	}
+	iterBody(iter, hdr, "0", 1, &out)
+	return out, nil
+}
+
+// iterBody records the entity whose header is hdr at the iterator's current
+// position, reading its body from iter. A panic is recorded as an Err on this
+// node, discarding any records this node already produced so a failure stops
+// its own subtree only.
+func iterBody(iter *Iter, hdr textproto.Header, path string, depth int, out *[]nodeRecord) {
+	saved := len(*out)
+	defer func() {
+		if p := recover(); p != nil {
+			*out = (*out)[:saved]
+			*out = append(*out, nodeRecord{Path: path, Depth: depth, Err: fmt.Sprintf("panic: %v", p)})
+		}
+	}()
+
+	mt, params, kind := classifyType(hdr.Get("Content-Type"))
+
+	switch kind {
+	case kindMultipart:
+		*out = append(*out, nodeRecord{Path: path, Depth: depth, ContentType: mt})
+		iterMultipart(iter, params["boundary"], path, depth, out)
+
+	case kindEmbedded:
+		*out = append(*out, nodeRecord{Path: path, Depth: depth, ContentType: mt})
+		inner, err := iter.ReadHeader()
+		if err != nil {
+			*out = append(*out, nodeRecord{Path: childPath(path, 0), Depth: depth + 1, Err: err.Error()})
+			return
+		}
+		iterBody(iter, inner, childPath(path, 0), depth+1, out)
+
+	default:
+		h := sha256.New()
+		n, err := io.Copy(h, iter)
+		rec := nodeRecord{Path: path, Depth: depth, ContentType: mt, BodyLen: n}
+		copy(rec.BodySHA[:], h.Sum(nil))
+		if err != nil {
+			rec.Err = err.Error()
+		}
+		*out = append(*out, rec)
+	}
+}
+
+// iterMultipart drains the multipart frame introduced by boundary, recording
+// one child per part. The prologue contributes no record; it is framing. The
+// boundary comes from the Content-Type parameter, never from Iter.Boundary,
+// which reports the enclosing frame once a part is entered.
+func iterMultipart(iter *Iter, boundary, path string, depth int, out *[]nodeRecord) {
+	if err := iter.EnterMultipart(boundary); err != nil {
+		*out = append(*out, nodeRecord{Path: childPath(path, 0), Depth: depth + 1, Err: err.Error()})
+		return
+	}
+
+	// The prologue ends at the first delimiter and is discarded.
+	if _, err := io.Copy(io.Discard, iter); err != nil {
+		*out = append(*out, nodeRecord{Path: childPath(path, 0), Depth: depth + 1, Err: err.Error()})
+		_ = iter.ExitMultipart()
+		return
+	}
+
+	clean := false
+	for i := 0; ; i++ {
+		begin, err := iter.NextPart()
+		if err != nil {
+			*out = append(*out, nodeRecord{Path: childPath(path, i), Depth: depth + 1, Err: err.Error()})
+			break
+		}
+		if begin.Final {
+			clean = true
+			break
+		}
+
+		partHdr, err := iter.ReadHeader()
+		if err != nil {
+			*out = append(*out, nodeRecord{Path: childPath(path, i), Depth: depth + 1, Err: err.Error()})
+			break
+		}
+		iterBody(iter, partHdr, childPath(path, i), depth+1, out)
+	}
+
+	// The epilogue is framing and contributes no record. It can only be read
+	// once the close-delimiter was consumed.
+	if clean {
+		if _, err := io.Copy(io.Discard, iter); err != nil {
+			return
+		}
+	}
+	_ = iter.ExitMultipart()
+}
+
 // nodeKind classifies an entity by the media type of its header block.
 type nodeKind int
 
