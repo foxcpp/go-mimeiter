@@ -208,6 +208,37 @@ func TestCorpusFilesFatalRefusesEmptyCorpus(t *testing.T) {
 	require.Contains(t, string(out), "no files to compare", "the failure must say nothing was compared")
 }
 
+// TestCorpusOutcomeGuardRefusesJunkCorpus pins that a corpus of files neither
+// parser accepts fails each parity test at the end of its run rather than
+// passing with every file scored the same uninformative way. The guard has to
+// be observed from another process: t.Fatalf ends a test through runtime.Goexit,
+// which a caller cannot catch and turn into an assertion.
+func TestCorpusOutcomeGuardRefusesJunkCorpus(t *testing.T) {
+	dir := t.TempDir()
+	for i, junk := range []string{
+		"not a header line\r\n",
+		"garbage without a colon\r\n",
+		"\x00\x01 binary junk\r\n",
+	} {
+		name := filepath.Join(dir, fmt.Sprintf("junk%d.eml", i))
+		require.NoError(t, os.WriteFile(name, []byte(junk), 0o600))
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestReadParity$|TestWriteParity$|TestReconstruction$",
+		"-mimeiter.corpus="+dir, "-test.count=1")
+	out, err := cmd.CombinedOutput()
+
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, "a corpus nothing parses must fail the run, output:\n%s", out)
+	require.NotZero(t, exitErr.ExitCode())
+	require.Contains(t, string(out), "no file parsed cleanly with either parser",
+		"read parity must refuse a corpus where every file was both-rejected")
+	require.Contains(t, string(out), "no file was re-emitted byte-identically by either parser",
+		"write parity must refuse a corpus where every file was both-rejected")
+	require.Contains(t, string(out), "rebuild error",
+		"reconstruction must fail a corpus it cannot rebuild")
+}
+
 // nodeRecord is one node of a parsed MIME tree, reduced to the fields the two
 // parsers can be compared on. Path is the dot-separated child index from the
 // root, so two records with equal rendering describe the same node with the
@@ -229,7 +260,7 @@ func oneLine(n nodeRecord) string {
 	if n.Err != "" {
 		return fmt.Sprintf("%s d%d !%s", n.Path, n.Depth, n.Err)
 	}
-	return fmt.Sprintf("%s d%d %s len=%d sha=%x", n.Path, n.Depth, n.ContentType, n.BodyLen, n.BodySHA[:2])
+	return fmt.Sprintf("%s d%d %s len=%d sha=%x", n.Path, n.Depth, n.ContentType, n.BodyLen, n.BodySHA)
 }
 
 func TestNodeRecordLineDistinguishesBody(t *testing.T) {
@@ -237,7 +268,7 @@ func TestNodeRecordLineDistinguishesBody(t *testing.T) {
 	b := a
 	b.BodySHA[0] = 1
 
-	require.Equal(t, "0.1 d2 text/plain len=4 sha=0000", oneLine(a))
+	require.Equal(t, "0.1 d2 text/plain len=4 sha=0000000000000000000000000000000000000000000000000000000000000000", oneLine(a))
 	require.NotEqual(t, oneLine(a), oneLine(b))
 }
 
@@ -322,15 +353,26 @@ func TestWalkersAgreeOnTruncated(t *testing.T) {
 
 // walkIter parses data with Iter and returns records in the same shape as
 // walkBaseline. A root-level failure is returned as an error, since there is no
-// record to attach it to; every deeper failure becomes an Err on its node.
+// record to attach it to; every deeper failure becomes an Err on its node. A
+// library panic at the root is returned as an error, matching walkBaseline.
 func walkIter(data []byte, opts ...Option) ([]nodeRecord, error) {
 	iter, err := New(bytes.NewReader(data), opts...)
 	if err != nil {
 		return nil, err
 	}
 
-	var out []nodeRecord
-	hdr, err := iter.ReadHeader()
+	var (
+		out []nodeRecord
+		hdr textproto.Header
+	)
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("panic: %v", p)
+			}
+		}()
+		hdr, err = iter.ReadHeader()
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -702,6 +744,10 @@ func TestReadParity(t *testing.T) {
 	for _, res := range differing {
 		t.Logf("read parity: %s: %d differences", res.Name, len(res.Differences))
 	}
+
+	if agree == 0 && len(differing) == 0 && oneSided == 0 {
+		t.Fatalf("mimeiter: corpus %s: no file parsed cleanly with either parser (%d both-rejected); point -mimeiter.corpus at real messages", *corpusFlag, bothRejected)
+	}
 }
 
 func TestWritersAgreeOnValidMultipart(t *testing.T) {
@@ -1028,16 +1074,27 @@ func TestFirstByteDiffKeepsWhitespace(t *testing.T) {
 }
 
 // TestWriteParityEmittersAgreeOnNestedMultipart pins that both emitters descend
-// into a multipart nested inside a multipart part, so their output agrees on a
-// message whose bodies are all framing or leaf content.
+// into a multipart nested inside a multipart part: each must reproduce the
+// canonical writer framing of the fixture, not just agree with the other.
+//
+// The literal is the anchor. MultipartWriter.Close writes a CRLF before the
+// close-delimiter, so each nesting level contributes one extra CRLF the input
+// did not have: the input ends the inner frame with "--i--\r\n--o--" while the
+// output has "--i--\r\n\r\n--o--". A raw body copy cannot produce that, so the
+// assertion makes descent load-bearing. A go-message upgrade that changes this
+// framing should be noticed deliberately and adopted here, not papered over.
 func TestWriteParityEmittersAgreeOnNestedMultipart(t *testing.T) {
 	msg := []byte("Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\nContent-Type: multipart/alternative; boundary=i\r\n\r\n--i\r\nContent-Type: text/plain\r\n\r\ninner\r\n--i--\r\n--o--\r\n")
+
+	const want = "Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\nContent-Type: multipart/alternative; boundary=i\r\n\r\n--i\r\nContent-Type: text/plain\r\n\r\ninner\r\n--i--\r\n\r\n--o--\r\n"
 
 	a, err := iterToWriter(msg)
 	require.NoError(t, err)
 	b, err := baselineToWriter(msg)
 	require.NoError(t, err)
-	require.Equal(t, string(b), string(a))
+
+	require.Equal(t, want, string(a), "iter emitter must reproduce the canonical writer framing")
+	require.Equal(t, want, string(b), "baseline emitter must reproduce the canonical writer framing")
 }
 
 func TestWriteParity(t *testing.T) {
@@ -1091,22 +1148,28 @@ func TestWriteParity(t *testing.T) {
 	for _, d := range differing {
 		t.Logf("write parity: %s", d)
 	}
+
+	if agree == 0 && len(differing) == 0 && oneSided == 0 {
+		t.Fatalf("mimeiter: corpus %s: no file was re-emitted byte-identically by either parser (%d both-rejected); point -mimeiter.corpus at real messages", *corpusFlag, bothRejected)
+	}
 }
 
 func TestRebuildIterReproducesEpilogue(t *testing.T) {
 	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nx\r\n--b--\r\n\r\n")
 
-	got, err := rebuildIter(msg)
+	got, off, err := rebuildIterOffset(msg)
 	require.NoError(t, err)
 	require.Equal(t, string(msg), string(got))
+	require.Equal(t, int64(len(msg)), off, "reconstruction must consume every input byte")
 }
 
 func TestRebuildIterReproducesPaddedDelimiter(t *testing.T) {
 	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b  \r\n\r\nx\r\n--b-- \r\n")
 
-	got, err := rebuildIter(msg)
+	got, off, err := rebuildIterOffset(msg)
 	require.NoError(t, err)
 	require.Equal(t, string(msg), string(got))
+	require.Equal(t, int64(len(msg)), off, "reconstruction must consume every input byte")
 }
 
 // rebuildIter reconstructs data from the spans Iter reports, in message order:
@@ -1117,23 +1180,36 @@ func TestRebuildIterReproducesPaddedDelimiter(t *testing.T) {
 //
 // A section that NextPart discards unread is never reported and is absent from
 // the result. A library panic is returned as an error.
-func rebuildIter(data []byte, opts ...Option) (out []byte, err error) {
+func rebuildIter(data []byte, opts ...Option) ([]byte, error) {
+	out, _, err := rebuildIterOffset(data, opts...)
+	return out, err
+}
+
+// rebuildIterOffset is rebuildIter plus the iterator's final input offset, which
+// is the number of bytes the reconstruction consumed. A full reconstruction of
+// data consumes exactly len(data) bytes, so a caller can tell a real walk from
+// one that returns its input untouched.
+func rebuildIterOffset(data []byte, opts ...Option) (out []byte, offset int64, err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			out, err = nil, fmt.Errorf("panic: %v", p)
+			out, offset, err = nil, 0, fmt.Errorf("panic: %v", p)
 		}
 	}()
 
 	iter, err := New(bytes.NewReader(data), opts...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	hdr, err := iter.ReadHeader()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return rebuildBody(append(out, iter.RawHeader()...), iter, hdr)
+	out, err = rebuildBody(append(out, iter.RawHeader()...), iter, hdr)
+	if err != nil {
+		return out, 0, err
+	}
+	return out, iter.Offset(), nil
 }
 
 // rebuildBody appends the body of the entity whose header is hdr, reading it
@@ -1219,9 +1295,10 @@ func TestRebuildIterFailsOnTruncatedMultipart(t *testing.T) {
 func TestRebuildIterReproducesEmbeddedMessage(t *testing.T) {
 	msg := []byte("Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\nContent-Type: multipart/alternative; boundary=i\r\n\r\n--i\r\nContent-Type: text/plain\r\n\r\nnested\r\n--i--\r\n--o--\r\n")
 
-	got, err := rebuildIter(msg)
+	got, off, err := rebuildIterOffset(msg)
 	require.NoError(t, err)
 	require.Equal(t, string(msg), string(got))
+	require.Equal(t, int64(len(msg)), off, "reconstruction must consume every input byte")
 }
 
 func TestReconstruction(t *testing.T) {
@@ -1242,10 +1319,21 @@ func TestReconstruction(t *testing.T) {
 			t.Fatalf("mimeiter: corpus %s: %v", file, err)
 		}
 
-		got, err := rebuildIter(data)
+		got, off, err := rebuildIterOffset(data)
 		if err != nil {
 			rebuildErrors++
 			t.Errorf("%s: rebuild error: %v", file, err)
+			continue
+		}
+
+		// A reconstruction that consumed the whole input has walked it; one that
+		// stopped short cannot have reproduced it. This is checked before the byte
+		// comparison so an echo stub, which consumes nothing, is a mismatch rather
+		// than an exact rebuild.
+		if off != int64(len(data)) {
+			detail := fmt.Sprintf("consumed %d of %d input bytes", off, len(data))
+			t.Errorf("%s: reconstruction is incomplete: %s", file, detail)
+			differing = append(differing, file+": "+detail)
 			continue
 		}
 
@@ -1265,5 +1353,9 @@ func TestReconstruction(t *testing.T) {
 		len(files), sizeSkipped, exact, rebuildErrors, len(differing))
 	for _, d := range differing {
 		t.Logf("reconstruction: %s", d)
+	}
+
+	if exact == 0 && rebuildErrors == 0 {
+		t.Fatalf("mimeiter: corpus %s: no file was reconstructed exactly from Iter spans; point -mimeiter.corpus at real messages", *corpusFlag)
 	}
 }

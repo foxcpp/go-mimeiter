@@ -95,10 +95,17 @@ file, which is the intended behaviour.
 | Condition | `go-message` | `go-mimeiter` |
 |---|---|---|
 | close-delimiter followed by junk (`--b--junk`) | error `expecting a new Part` | accepted as the final delimiter |
-| `--boundary-x` | error `multipart: unexpected line in Next()` | treated as body bytes |
+| `--boundary-x` | error `expecting a new Part; got line "--b-x\r\n"` | treated as body bytes |
 | truncated multipart | `multipart: NextPart: EOF` | `ErrTruncatedMultipart` |
 | zero-length part header (`--b\r\n--b--`) | `malformed MIME header line` | empty header, valid part |
 | bare-LF final delimiter after CRLF parts | `expecting a new Part` | accepted |
+| truncated enclosing frame whose inner epilogue is non-empty | one failure recorded at the outer level | the same failure recorded at the inner and outer level, so the record counts differ |
+
+The last row is a false positive of the record-count comparison on
+already-malformed input, not a behavioural difference: both parsers reject the
+message, they just attach the failure to a different number of enclosing levels.
+It cannot occur on a corpus of well-formed messages, and it is not treated as a
+behavioural divergence.
 
 ### Defect found in `go-mimeiter`, documented and deliberately not fixed
 

@@ -657,7 +657,7 @@ git commit --no-gpg-sign -m "docs: record parity results for the Inbox corpus" -
 
 **Files:**
 - Modify: `README.md`
-- Modify: `openspec/changes/go-mimeiter/apply.md`
+- Modify: `/home/foxcpp/Projects/maddy-workspace/openspec/openspec/changes/go-mimeiter/apply.md` (OpenSpec store, outside this worktree)
 
 **Interfaces:**
 - Consumes: everything above.
@@ -677,9 +677,11 @@ Expected: three `--- SKIP` lines naming `-mimeiter.corpus`.
 
 Document the three parity tests, the flags, the size cap and `-corpus.all`, single-file mode, and a link to `docs/parity-corpus-report.md`. State plainly what each test proves and that container framing is compared through `rebuildIter`, not through the writer.
 
-- [ ] **Step 4: Record in `apply.md`**
+- [ ] **Step 4: Record in the OpenSpec store**
 
 Add a `### Corpus parity` subsection under Verification Evidence with the commands, outcomes, and the documented divergence classes.
+
+Edit `/home/foxcpp/Projects/maddy-workspace/openspec/openspec/changes/go-mimeiter/apply.md`, which is the OpenSpec store root outside this worktree. The edit does not appear in this worktree's diff, so it is not part of the commit below; do not look for it there.
 
 - [ ] **Step 5: Commit**
 
