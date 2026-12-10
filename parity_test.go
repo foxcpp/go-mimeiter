@@ -1321,19 +1321,31 @@ func (f flipReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// TestRebuildIterUsesReportedSpansNotInput pins that the reconstruction is built
-// from the spans Iter reports rather than from the bytes it was handed. The
-// reader rewrites every 'Z' to 'Q', so an implementation returning its input
-// emits 'Z' where a span-based one emits 'Q'. Prologue, body and epilogue each
-// carry a 'Z', covering the three span sources at once.
+// TestRebuildIterUsesReportedSpansNotInput pins that the reconstruction carries
+// the bytes Iter actually read rather than a stale copy of the caller's buffer,
+// and that it emits every section: the reader rewrites each 'Z' to 'Q', so the
+// expected output differs from the input in the prologue, the body and the
+// epilogue while all framing is preserved.
+//
+// Byte equality cannot distinguish a span-built reconstruction from one that
+// re-reads and returns the input, because on a well-formed message the two are
+// identical by construction. That case is covered by
+// TestRebuildIterFailsOnTruncatedMultipart, which requires an error and nil
+// output where a re-read would succeed.
 func TestRebuildIterUsesReportedSpansNotInput(t *testing.T) {
 	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\nprologue Z\r\n--b\r\nContent-Type: text/plain\r\n\r\nbody Z\r\n--b--\r\nepilogue Z\r\n")
 
-	got, _, err := rebuildFromReader(flipReader{bytes.NewReader(msg)})
+	got, off, err := rebuildFromReader(flipReader{bytes.NewReader(msg)})
 	require.NoError(t, err)
 
-	require.Contains(t, string(got), "Q", "the reconstruction must carry the bytes the iterator reported")
-	require.NotContains(t, string(got), "Z", "the reconstruction must not carry the original input's bytes")
+	// The reader rewrites every 'Z' to 'Q', so a reconstruction carrying the
+	// caller's original bytes would contain 'Z'. Comparing against the exact
+	// expected value also fails a reconstruction that drops any framing or
+	// section.
+	want := bytes.ReplaceAll(msg, []byte("Z"), []byte("Q"))
+	require.Equal(t, string(want), string(got))
+	require.Equal(t, int64(len(msg)), off, "reconstruction must consume every input byte")
+	require.Equal(t, 3, strings.Count(string(got), "Q"), "prologue, body and epilogue must each be emitted")
 }
 
 func TestReconstruction(t *testing.T) {
