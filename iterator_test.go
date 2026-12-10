@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"mime"
 	"strings"
 	"testing"
 
+	"github.com/emersion/go-message/textproto"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1160,4 +1162,249 @@ func TestTruncatedErrorIsSticky(t *testing.T) {
 	require.ErrorIs(t, err, ErrTruncatedMultipart)
 	_, err = iter.Read(make([]byte, 4))
 	require.ErrorIs(t, err, ErrTruncatedMultipart)
+}
+
+// reconstruct drains the whole message in tree order and returns the bytes the
+// iterator reported, in the order they must be concatenated to reproduce input.
+//
+// It drives the public API the way a consumer does: the root message header is
+// read first, and a body is descended into when its Content-Type is multipart/*
+// or message/rfc822 / message/global. Everything the iterator reports is
+// appended verbatim: header blocks, delimiters, bodies, prologue and epilogue.
+func reconstruct(t *testing.T, input string, opts ...Option) string {
+	t.Helper()
+
+	out, _ := reconstructTree(t, input, opts...)
+	return out
+}
+
+// reconstructTree is reconstruct plus the deepest multipart nesting it
+// descended to, so a caller can tell a full traversal from a plain body copy.
+func reconstructTree(t *testing.T, input string, opts ...Option) (string, int) {
+	t.Helper()
+
+	iter, err := New(strings.NewReader(input), opts...)
+	require.NoError(t, err)
+
+	var out bytes.Buffer
+	depth := 0
+	hdr, err := iter.ReadHeader()
+	require.NoError(t, err)
+	out.Write(append([]byte(nil), iter.RawHeader()...))
+	reconstructBody(t, iter, &out, hdr, 0, &depth)
+
+	require.Equal(t, int64(len(input)), iter.Offset(), "the drained message must consume every input byte")
+
+	return out.String(), depth
+}
+
+// reconstructBody drains a message body starting at the current position and
+// appends every reported byte to out. hdr is the header block that introduced
+// the body; a non-multipart body is copied as ordinary section bytes. level is
+// the number of multipart frames already open, and maxLevel records the deepest
+// one reached.
+func reconstructBody(t *testing.T, iter *Iter, out *bytes.Buffer, hdr textproto.Header, level int, maxLevel *int) {
+	t.Helper()
+
+	contentType := hdr.Get("Content-Type")
+	lower := strings.ToLower(contentType)
+
+	switch {
+	case strings.HasPrefix(lower, "multipart/"):
+		_, params, err := mime.ParseMediaType(contentType)
+		require.NoError(t, err)
+		boundary := params["boundary"]
+		require.NotEmpty(t, boundary, "a multipart part must name its boundary")
+
+		require.NoError(t, iter.EnterMultipart(boundary))
+		reconstructMultipart(t, iter, out, level+1, maxLevel)
+
+	case strings.HasPrefix(lower, "message/rfc822"), strings.HasPrefix(lower, "message/global"):
+		// The embedded message is another header block followed by another body.
+		inner, err := iter.ReadHeader()
+		require.NoError(t, err)
+		out.Write(append([]byte(nil), iter.RawHeader()...))
+		reconstructBody(t, iter, out, inner, level, maxLevel)
+
+	default:
+		_, err := io.Copy(out, iter)
+		require.NoError(t, err)
+	}
+}
+
+// reconstructMultipart drains the multipart frame that has just been entered,
+// appending its prologue, every part, and its epilogue, then exits the frame.
+func reconstructMultipart(t *testing.T, iter *Iter, out *bytes.Buffer, level int, maxLevel *int) {
+	t.Helper()
+
+	if level > *maxLevel {
+		*maxLevel = level
+	}
+
+	// The prologue ends at the first delimiter.
+	_, err := io.Copy(out, iter)
+	require.NoError(t, err)
+
+	for {
+		begin, err := iter.NextPart()
+		require.NoError(t, err)
+		out.Write(append([]byte(nil), begin.RawDelimiter...))
+		if begin.Final {
+			break
+		}
+
+		hdr, err := iter.ReadHeader()
+		require.NoError(t, err)
+		out.Write(append([]byte(nil), iter.RawHeader()...))
+		reconstructBody(t, iter, out, hdr, level, maxLevel)
+	}
+
+	// The epilogue runs to the enclosing delimiter, or to EOF at the outermost
+	// frame.
+	_, err = io.Copy(out, iter)
+	require.NoError(t, err)
+	require.NoError(t, iter.ExitMultipart())
+}
+
+// reconstructSkippingBodies walks a flat multipart frame reading each part
+// header but leaving every part body unread, so NextPart discards those bodies.
+func reconstructSkippingBodies(t *testing.T, input, boundary string) string {
+	t.Helper()
+
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+
+	var out bytes.Buffer
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+	out.Write(append([]byte(nil), iter.RawHeader()...))
+
+	require.NoError(t, iter.EnterMultipart(boundary))
+
+	_, err = io.Copy(&out, iter)
+	require.NoError(t, err)
+
+	for {
+		begin, err := iter.NextPart()
+		require.NoError(t, err)
+		out.Write(append([]byte(nil), begin.RawDelimiter...))
+		if begin.Final {
+			break
+		}
+
+		_, err = iter.ReadHeader()
+		require.NoError(t, err)
+		out.Write(append([]byte(nil), iter.RawHeader()...))
+	}
+
+	_, err = io.Copy(&out, iter)
+	require.NoError(t, err)
+	require.NoError(t, iter.ExitMultipart())
+
+	return out.String()
+}
+
+// nestedInput is a multipart/mixed containing a multipart/alternative
+// containing a multipart/related containing a text/plain leaf.
+const nestedInput = "Content-Type: multipart/mixed; boundary=\"l1\"\r\n" +
+	"\r\n" +
+	"--l1\r\n" +
+	"Content-Type: multipart/alternative; boundary=\"l2\"\r\n" +
+	"\r\n" +
+	"--l2\r\n" +
+	"Content-Type: multipart/related; boundary=\"l3\"\r\n" +
+	"\r\n" +
+	"--l3\r\n" +
+	"Content-Type: text/plain\r\n" +
+	"\r\n" +
+	"deep body" +
+	"\r\n--l3--\r\n" +
+	"\r\n--l2--\r\n" +
+	"\r\n--l1--\r\n"
+
+func TestReconstructOriginal(t *testing.T) {
+	const rootMixed = "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
+
+	tests := []struct {
+		name  string
+		input string
+		// depth is the deepest multipart nesting the driver descended to, which
+		// proves the tree was actually walked rather than copied as one body.
+		depth int
+	}{
+		{
+			name:  "prologue parts and epilogue",
+			input: "Content-Type: multipart/mixed; boundary=\"MyBoundary\"\r\n\r\n" + testMultipartBody("\r\n"),
+			depth: 1,
+		},
+		{
+			name:  "lf line endings",
+			input: "Content-Type: multipart/mixed; boundary=\"MyBoundary\"\n\n" + testMultipartBody("\n"),
+			depth: 1,
+		},
+		{
+			name:  "embedded message",
+			input: "Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n" + embeddedInput,
+			depth: 2,
+		},
+		{
+			name:  "no prologue and no epilogue",
+			input: rootMixed + "--b\r\n\r\nbody\r\n--b--\r\n",
+			depth: 1,
+		},
+		{
+			name:  "close delimiter at eof without trailing crlf",
+			input: rootMixed + "--b\r\n\r\nbody\r\n--b--",
+			depth: 1,
+		},
+		{
+			name:  "transport padding on both delimiters",
+			input: rootMixed + "--b  \r\n\r\nbody\r\n--b--  \r\n",
+			depth: 1,
+		},
+		{
+			name:  "three levels deep",
+			input: nestedInput,
+			depth: 3,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, depth := reconstructTree(t, tt.input)
+			require.Equal(t, tt.input, got)
+			require.Equal(t, tt.depth, depth, "the driver must descend into every multipart")
+		})
+	}
+}
+
+// TestReconstructHandlesPaddedDelimiters pins that a delimiter padded with many
+// spaces still round-trips exactly, which is what makes accepting transport
+// padding meaningful. The padding stays under the delimiter-line limit and well
+// under DefaultBufferSize.
+func TestReconstructHandlesPaddedDelimiters(t *testing.T) {
+	pad := strings.Repeat(" ", DefaultBufferSize-16)
+	input := "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n" +
+		"--b" + pad + "\r\n" +
+		"\r\nbody\r\n" +
+		"--b--" + pad + "\r\n"
+
+	require.Equal(t, input, reconstruct(t, input))
+}
+
+// TestReconstructFailsWhenSectionSkipped pins the documented caveat: framing is
+// replayable only for sections the caller drained. Advancing with NextPart
+// without reading a body discards that body, so the reconstruction is the input
+// minus exactly those bytes.
+func TestReconstructFailsWhenSectionSkipped(t *testing.T) {
+	const header = "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
+	input := header + "--b\r\n" + "\r\nfirst" + "\r\n--b\r\n" + "\r\nsecond" + "\r\n--b--\r\n"
+
+	// Draining every section reproduces the input.
+	require.Equal(t, input, reconstruct(t, input))
+
+	// Each skipped part loses exactly its body bytes; framing and headers stay.
+	want := strings.ReplaceAll(input, "first", "")
+	want = strings.ReplaceAll(want, "second", "")
+	require.Equal(t, want, reconstructSkippingBodies(t, input, "b"))
 }
