@@ -49,6 +49,19 @@ func corpusFiles(t *testing.T, path string) (files []string, skipped int) {
 	return files, skipped
 }
 
+// corpusFilesFatal is corpusFiles for a parity test: it additionally fails when
+// the scan yields nothing to compare, so a run over an empty or fully capped
+// directory cannot pass while asserting nothing.
+func corpusFilesFatal(t *testing.T, path string) (files []string, skipped int) {
+	t.Helper()
+
+	files, skipped = corpusFiles(t, path)
+	if len(files) == 0 {
+		t.Fatalf("mimeiter: corpus %s: no files to compare (%d skipped as oversized); point -mimeiter.corpus at a smaller set or pass -mimeiter.corpus.all", path, skipped)
+	}
+	return files, skipped
+}
+
 // discoverCorpus is corpusFiles without the testing dependency, so the failure
 // path can be exercised as a returned error.
 func discoverCorpus(path string) (files []string, skipped int, err error) {
@@ -164,6 +177,35 @@ func TestCorpusDiscoverMissingPathNamesIt(t *testing.T) {
 	_, _, err := discoverCorpus(missing)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), missing, "the failure must name the path")
+}
+
+// corpusEmptyEnv names the directory the empty-corpus helper points at.
+const corpusEmptyEnv = "MIMEITER_CORPUS_EMPTY_HELPER"
+
+// TestHelperProcessCorpusEmpty is not a real test: it is the child of
+// TestCorpusFilesFatalRefusesEmptyCorpus and runs only when corpusEmptyEnv is
+// set. It uses the same helper as the parity tests, so a corpus that yields no
+// file fails the run rather than passing with nothing compared.
+func TestHelperProcessCorpusEmpty(t *testing.T) {
+	dir := os.Getenv(corpusEmptyEnv)
+	if dir == "" {
+		t.Skip("helper process only")
+	}
+	corpusFilesFatal(t, dir)
+}
+
+func TestCorpusFilesFatalRefusesEmptyCorpus(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("x"), 0o600))
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcessCorpusEmpty")
+	cmd.Env = append(os.Environ(), corpusEmptyEnv+"="+dir)
+	out, err := cmd.CombinedOutput()
+
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, "an empty corpus must fail the run, output:\n%s", out)
+	require.NotZero(t, exitErr.ExitCode())
+	require.Contains(t, string(out), "no files to compare", "the failure must say nothing was compared")
 }
 
 // nodeRecord is one node of a parsed MIME tree, reduced to the fields the two
@@ -342,14 +384,21 @@ func iterBody(iter *Iter, hdr textproto.Header, path string, depth int, out *[]n
 // boundary comes from the Content-Type parameter, never from Iter.Boundary,
 // which reports the enclosing frame once a part is entered.
 //
-// The frame is popped on every exit path. A failed epilogue drain is recorded as
-// the child following the last part, the position the next NextPart would have
-// reported, so the walk keeps the shape go-message produces for the same input.
+// A failed epilogue drain is recorded as the child following the last part, the
+// position the next NextPart would have reported, so the walk keeps the shape
+// go-message produces for the same input.
 func iterMultipart(iter *Iter, boundary, path string, depth int, out *[]nodeRecord) {
 	if err := iter.EnterMultipart(boundary); err != nil {
 		*out = append(*out, nodeRecord{Path: childPath(path, 0), Depth: depth + 1, Err: err.Error()})
 		return
 	}
+
+	// The frame is popped on every exit path, including a failure inside a part:
+	// leaving it on the stack would make the enclosing loop's NextPart report an
+	// invalid iterator state, which is harness misuse dressed up as parser
+	// output. The error is discarded because every section this function reads is
+	// drained or abandoned below, and ExitMultipart can only fail by draining
+	// what the loop above already reported.
 	defer func() { _ = iter.ExitMultipart() }()
 
 	// The prologue ends at the first delimiter and is discarded.
@@ -602,7 +651,7 @@ func TestReadParity(t *testing.T) {
 		t.Skip("set -mimeiter.corpus to a message file or a directory of *.eml files to compare the parsers")
 	}
 
-	files, sizeSkipped := corpusFiles(t, *corpusFlag)
+	files, sizeSkipped := corpusFilesFatal(t, *corpusFlag)
 
 	var (
 		agree, bothRejected, oneSided int
@@ -739,6 +788,11 @@ func iterWriteMultipart(w io.Writer, iter *Iter, boundary string) error {
 	if err := iter.EnterMultipart(boundary); err != nil {
 		return err
 	}
+
+	// The frame is popped on every exit path so a failed part cannot leak state
+	// into the enclosing emission. The error is discarded because the sections
+	// this function reads are drained below, leaving ExitMultipart nothing to
+	// fail on that the caller has not already been told about.
 	defer func() { _ = iter.ExitMultipart() }()
 
 	if _, err := io.Copy(io.Discard, iter); err != nil {
@@ -991,7 +1045,7 @@ func TestWriteParity(t *testing.T) {
 		t.Skip("set -mimeiter.corpus to a message file or a directory of *.eml files to compare the parsers")
 	}
 
-	files, sizeSkipped := corpusFiles(t, *corpusFlag)
+	files, sizeSkipped := corpusFilesFatal(t, *corpusFlag)
 
 	var (
 		agree, bothRejected, oneSided int
@@ -1175,7 +1229,7 @@ func TestReconstruction(t *testing.T) {
 		t.Skip("set -mimeiter.corpus to a message file or a directory of *.eml files to reconstruct from Iter spans")
 	}
 
-	files, sizeSkipped := corpusFiles(t, *corpusFlag)
+	files, sizeSkipped := corpusFilesFatal(t, *corpusFlag)
 
 	var (
 		exact, rebuildErrors int

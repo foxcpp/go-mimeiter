@@ -197,3 +197,42 @@ check anyway before descending.
   `transport-padding`.
 - Byte-identical reconstruction requires draining each section.
 - No part-count limit.
+
+## Testing against go-message
+
+`parity_test.go` compares this package with `go-message/textproto` over a
+directory of `.eml` files. The tests skip unless a corpus is named, so the
+normal test run is unaffected:
+
+```bash
+go test ./ -run 'TestReadParity|TestWriteParity|TestReconstruction' -v \
+    -mimeiter.corpus=/path/to/corpus
+```
+
+Pointing `-mimeiter.corpus` at a single file runs only that file, which is the
+way to investigate one message.
+
+| Test | What it proves |
+|---|---|
+| `TestReadParity` | Both parsers produce the same tree: path, depth, content type, leaf body length and SHA-256 |
+| `TestWriteParity` | Both parses, re-emitted through `go-message`'s `MultipartWriter`, are byte-identical |
+| `TestReconstruction` | The spans `Iter` reports concatenate to the original file, byte for byte |
+
+`TestWriteParity` feeds both sides through the same writer on purpose. That
+writer cannot emit an epilogue, transport padding, or the leading CRLF before a
+first delimiter, so using it on one side only would measure the writer instead
+of the parser. Container framing is therefore proved by `TestReconstruction`,
+which needs no baseline.
+
+The writer also swallows `WriteHeader`'s error inside `CreatePart` on both
+sides, so a part header containing a bare CRLF is scored as agreement on the
+same wrong output rather than as a divergence.
+
+`-mimeiter.corpus.maxbytes` (default 4 MiB) skips large files during a directory
+scan; `-mimeiter.corpus.all` disables the cap. A scan that yields no file fails
+the run instead of passing with nothing compared.
+
+There is no allowance table and no per-file allowlist: any divergence fails the
+run. Results over both corpora used during development, and the malformed-input
+classes where the two parsers deliberately differ, are in
+[`docs/parity-corpus-report.md`](docs/parity-corpus-report.md).
