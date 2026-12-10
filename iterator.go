@@ -164,14 +164,15 @@ type frameState struct {
 // It is intentionally low-level and strives to reduce memory allocations as
 // much as possible.
 type Iter struct {
-	// owned is the iterator-allocated buffer, reused across resets.
+	// owned is the buffer the iterator allocates for itself, reused across
+	// resets.
 	owned *bufio.Reader
-	// borrowed is a caller-supplied buffer. It is read from but never Reset,
-	// so the caller keeps its buffered bytes and its own source.
-	borrowed *bufio.Reader
-	r        *bufio.Reader
-	offset   int64
-	lines    int
+	// r is the buffer currently read from: either owned or a caller-supplied
+	// buffer. A caller-supplied one is never Reset, so the caller keeps its
+	// buffered bytes and its own source.
+	r      *bufio.Reader
+	offset int64
+	lines  int
 	// pendingCR reports that the last consumed byte was '\r'. A '\n' at the
 	// start of the next chunk then completes a CRLF pair split across calls.
 	pendingCR bool
@@ -215,10 +216,9 @@ func New(r io.Reader, opts ...Option) (*Iter, error) {
 }
 
 func (iter *Iter) init(r io.Reader, opts ...Option) error {
-	// A pooled Iter must not carry a buffer borrowed for a previous message into
-	// a new one, or a later Reset would write through the old caller's buffer.
+	// A pooled Iter must not carry a buffer from a previous message into a new
+	// one, or a later Reset would write through the old caller's buffer.
 	iter.owned = nil
-	iter.borrowed = nil
 	iter.r = nil
 
 	iter.maxNesting = DefaultMaxMultipartNesting
@@ -250,10 +250,8 @@ func (iter *Iter) Reset(r io.Reader) error {
 		if br.Size() < iter.maxDelimiterLineSize {
 			return ErrInvalidLimit
 		}
-		iter.borrowed = br
 		iter.r = br
 	} else {
-		iter.borrowed = nil
 		if iter.owned == nil || iter.owned.Size() < iter.maxDelimiterLineSize {
 			iter.owned = bufio.NewReaderSize(r, iter.maxDelimiterLineSize)
 		} else {
@@ -281,7 +279,6 @@ func (iter *Iter) Free() {
 	if iter.owned != nil && iter.owned.Size() > DefaultBufferSize {
 		iter.owned = nil
 	}
-	iter.borrowed = nil
 	iter.r = nil
 	iterPool.Put(iter)
 }
