@@ -654,3 +654,213 @@ func TestReadParity(t *testing.T) {
 		t.Logf("read parity: %s: %d differences", res.Name, len(res.Differences))
 	}
 }
+
+func TestWritersAgreeOnValidMultipart(t *testing.T) {
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\nprologue\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b\r\nContent-Type: text/plain\r\n\r\ntwo\r\n--b--\r\nepilogue\r\n")
+
+	fromIter, err := iterToWriter(msg)
+	require.NoError(t, err)
+	fromBaseline, err := baselineToWriter(msg)
+	require.NoError(t, err)
+
+	require.Equal(t, string(fromBaseline), string(fromIter))
+}
+
+func TestWriterPathWritesPartBodies(t *testing.T) {
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n")
+
+	out, err := iterToWriter(msg)
+	require.NoError(t, err)
+	require.Contains(t, string(out), "hello")
+	require.Contains(t, string(out), "--b--")
+}
+
+// iterToWriter re-serialises data through Iter and the go-message multipart
+// writer and returns the result. Prologue and epilogue are discarded on both
+// this and the baseline path, so a comparison of the two outputs measures parse
+// fidelity rather than framing reproduction. A library panic is returned as an
+// error.
+func iterToWriter(data []byte, opts ...Option) (out []byte, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			out, err = nil, fmt.Errorf("panic: %v", p)
+		}
+	}()
+
+	iter, err := New(bytes.NewReader(data), opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	hdr, err := iter.ReadHeader()
+	if err != nil {
+		return nil, err
+	}
+
+	var buf bytes.Buffer
+	if err := textproto.WriteHeader(&buf, hdr); err != nil {
+		return nil, err
+	}
+	if err := iterWriteBody(&buf, iter, hdr); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// iterWriteBody writes the body of the entity whose header is hdr, reading it
+// from iter at the iterator's current position.
+func iterWriteBody(w io.Writer, iter *Iter, hdr textproto.Header) error {
+	_, params, kind := classifyType(hdr.Get("Content-Type"))
+
+	switch kind {
+	case kindMultipart:
+		return iterWriteMultipart(w, iter, params["boundary"])
+
+	case kindEmbedded:
+		inner, err := iter.ReadHeader()
+		if err != nil {
+			return err
+		}
+		if err := textproto.WriteHeader(w, inner); err != nil {
+			return err
+		}
+		return iterWriteBody(w, iter, inner)
+	}
+
+	_, err := io.Copy(w, iter)
+	return err
+}
+
+// iterWriteMultipart writes the multipart frame introduced by boundary, one
+// part per NextPart until the close-delimiter. The boundary comes from the
+// Content-Type parameter, never from Iter.Boundary. Prologue and epilogue are
+// framing and are discarded.
+func iterWriteMultipart(w io.Writer, iter *Iter, boundary string) error {
+	if err := iter.EnterMultipart(boundary); err != nil {
+		return err
+	}
+	defer func() { _ = iter.ExitMultipart() }()
+
+	if _, err := io.Copy(io.Discard, iter); err != nil {
+		return err
+	}
+
+	mw := textproto.NewMultipartWriter(w)
+	if err := mw.SetBoundary(boundary); err != nil {
+		return err
+	}
+
+	for {
+		begin, err := iter.NextPart()
+		if err != nil {
+			return err
+		}
+		if begin.Final {
+			break
+		}
+
+		partHdr, err := iter.ReadHeader()
+		if err != nil {
+			return err
+		}
+		partW, err := mw.CreatePart(partHdr)
+		if err != nil {
+			return err
+		}
+		if err := iterWriteBody(partW, iter, partHdr); err != nil {
+			return err
+		}
+	}
+
+	if err := mw.Close(); err != nil {
+		return err
+	}
+
+	if _, err := io.Copy(io.Discard, iter); err != nil {
+		return err
+	}
+	return nil
+}
+
+// baselineToWriter re-serialises data through go-message/textproto and its own
+// multipart writer, mirroring iterToWriter. Prologue and epilogue are discarded,
+// so its output compares against iterToWriter on parse fidelity alone. A library
+// panic is returned as an error.
+func baselineToWriter(data []byte) (out []byte, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			out, err = nil, fmt.Errorf("panic: %v", p)
+		}
+	}()
+
+	br := bufio.NewReader(bytes.NewReader(data))
+	hdr, err := textproto.ReadHeader(br)
+	if err != nil {
+		return nil, err
+	}
+
+	var buf bytes.Buffer
+	if err := textproto.WriteHeader(&buf, hdr); err != nil {
+		return nil, err
+	}
+	if err := baselineWriteBody(&buf, hdr, br); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// baselineWriteBody writes the body of the entity whose header is hdr, reading
+// it from r. A multipart part's header is already parsed, so r is the part body
+// itself and no second header read happens.
+func baselineWriteBody(w io.Writer, hdr textproto.Header, r io.Reader) error {
+	_, params, kind := classifyType(hdr.Get("Content-Type"))
+
+	switch kind {
+	case kindMultipart:
+		return baselineWriteMultipart(w, params["boundary"], r)
+
+	case kindEmbedded:
+		br := bufio.NewReader(r)
+		inner, err := textproto.ReadHeader(br)
+		if err != nil {
+			return err
+		}
+		if err := textproto.WriteHeader(w, inner); err != nil {
+			return err
+		}
+		return baselineWriteBody(w, inner, br)
+	}
+
+	_, err := io.Copy(w, r)
+	return err
+}
+
+// baselineWriteMultipart writes the multipart frame introduced by boundary, one
+// part per NextPart until io.EOF. The prologue and epilogue are framing and are
+// discarded, matching iterWriteMultipart.
+func baselineWriteMultipart(w io.Writer, boundary string, r io.Reader) error {
+	mr := textproto.NewMultipartReader(r, boundary)
+	mw := textproto.NewMultipartWriter(w)
+	if err := mw.SetBoundary(boundary); err != nil {
+		return err
+	}
+
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+
+		partW, err := mw.CreatePart(part.Header)
+		if err != nil {
+			return err
+		}
+		if err := baselineWriteBody(partW, part.Header, part); err != nil {
+			return err
+		}
+	}
+	return mw.Close()
+}
