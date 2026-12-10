@@ -157,6 +157,9 @@ type frameState struct {
 	// line break before the delimiter is either absent or already consumed as
 	// framing, and is cleared by the first byte emitted or discarded.
 	allowBare bool
+	// hdrDone reports that the current section's header block was already
+	// claimed by ReadHeader.
+	hdrDone bool
 }
 
 // Iter reads a MIME tree from an io.Reader.
@@ -180,6 +183,13 @@ type Iter struct {
 	frames       []frameState
 	hdrScratch   []byte
 	delimScratch []byte
+
+	// rootHdrDone reports that ReadHeader already claimed the root header
+	// block. Framed sections track the same flag on their frameState.
+	rootHdrDone bool
+	// hdrValid reports that hdrScratch holds the last header block read and may
+	// be returned by RawHeader.
+	hdrValid bool
 }
 
 // NewFromPool is equivalent to New but reuses Iter objects and scratch buffers
@@ -258,6 +268,8 @@ func (iter *Iter) Reset(r io.Reader) error {
 	iter.offset = 0
 	iter.lines = 0
 	iter.frames = iter.frames[:0]
+	iter.rootHdrDone = false
+	iter.hdrValid = false
 	return nil
 }
 
@@ -372,16 +384,207 @@ func (iter *Iter) ResetLines() {
 }
 
 // ReadHeader reads and parses the current section's header block.
+//
+// The block is accumulated incrementally into iterator-owned storage and parsed
+// from a throwaway reader, so every consumed byte is counted by Offset and Lines
+// and the input reader is never handed to textproto.
+//
+// A block ends at a blank line, at a delimiter at the start of a line (an empty
+// header; the delimiter stays unconsumed for NextPart) or at EOF. Body bytes are
+// never consumed, and a section may be read without calling ReadHeader.
+//
+// It returns ErrInvalidState when the section's header block was already read,
+// ErrHeaderTooLong when the block exceeds WithMaxHeaderSize and
+// ErrDelimiterTooLong when a delimiter candidate at a header position exceeds
+// WithMaxDelimiterLineSize.
 func (iter *Iter) ReadHeader() (textproto.Header, error) {
-	// TODO(Task 4): implement header scanning.
-	return textproto.Header{}, ErrInvalidState
+	if iter.hdrClaimed() {
+		return textproto.Header{}, ErrInvalidState
+	}
+	// The block is claimed even when reading it fails, so a retry cannot resume
+	// in its middle.
+	iter.markHdrClaimed()
+	iter.hdrValid = false
+	iter.hdrScratch = iter.hdrScratch[:0]
+
+	boundary, bounded := "", false
+	if n := len(iter.frames); n > 0 {
+		boundary, bounded = iter.sectionBoundary(&iter.frames[n-1])
+	}
+
+	for {
+		// A delimiter at a line start ends the block without a blank line. The
+		// zero-length case is just the first iteration: the delimiter belongs to
+		// the framing and stays unconsumed for NextPart.
+		if bounded {
+			hit, err := iter.headerDelimiter(boundary)
+			if err != nil {
+				return textproto.Header{}, err
+			}
+			if hit {
+				break
+			}
+		}
+
+		blank, complete, err := iter.readHeaderLine()
+		if err != nil {
+			return textproto.Header{}, err
+		}
+		if blank || !complete {
+			break
+		}
+	}
+
+	return iter.parseHeader()
+}
+
+// parseHeader turns the accumulated block into a textproto.Header and marks it
+// as the current RawHeader value.
+func (iter *Iter) parseHeader() (textproto.Header, error) {
+	hdr, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(iter.hdrScratch)))
+	if err != nil {
+		return textproto.Header{}, err
+	}
+	iter.hdrValid = true
+	return hdr, nil
 }
 
 // RawHeader returns the exact bytes of the last header block read, including
-// the terminating blank line. It is valid until the next NextPart or Reset.
+// the terminating blank line.
+//
+// Line endings are left as they appeared in the input and folded lines stay
+// folded, so the result reproduces the source bytes rather than the normalised
+// form textproto.WriteHeader would produce. The slice aliases iterator-owned
+// storage: it is valid until the next NextPart or Reset and is nil before the
+// first ReadHeader call.
 func (iter *Iter) RawHeader() []byte {
-	// TODO(Task 4): implement header scanning.
-	return nil
+	if !iter.hdrValid {
+		return nil
+	}
+	return iter.hdrScratch
+}
+
+// hdrClaimed reports whether the current section's header block was already
+// read.
+func (iter *Iter) hdrClaimed() bool {
+	if n := len(iter.frames); n > 0 {
+		return iter.frames[n-1].hdrDone
+	}
+	return iter.rootHdrDone
+}
+
+// markHdrClaimed records that the current section's header block was read.
+func (iter *Iter) markHdrClaimed() {
+	if n := len(iter.frames); n > 0 {
+		iter.frames[n-1].hdrDone = true
+		return
+	}
+	iter.rootHdrDone = true
+}
+
+// headerDelimiter reports whether a delimiter that ends the current section
+// starts exactly at the current position, where a header block may end without
+// accumulating a byte. The delimiter itself is not consumed.
+//
+// At a header position the preceding line break is already part of the consumed
+// framing or header, so the candidate is bare: classification starts at the
+// dashes, matching allowBare in the section scanner.
+func (iter *Iter) headerDelimiter(boundary string) (bool, error) {
+	dash := "--" + boundary
+	buf, peekErr := iter.peek()
+	atEOF := peekErr == io.EOF
+	if peekErr != nil && !atEOF {
+		return false, peekErr
+	}
+	if !bytes.HasPrefix(buf, []byte(dash)) {
+		return false, nil
+	}
+
+	_, _, status := classifyDelimiter(buf, dash, iter.maxDelimiterLineSize, atEOF)
+	switch status {
+	case statusMatch:
+		return true, nil
+	case statusTooLong:
+		return false, ErrDelimiterTooLong
+	case statusNeedMore:
+		// A candidate that fills the window cannot grow into a delimiter.
+		if !atEOF && len(buf) >= iter.delimiterWindow() {
+			return false, ErrDelimiterTooLong
+		}
+		return false, nil
+	}
+	return false, nil
+}
+
+// readHeaderLine accumulates one header line, its ending included. blank
+// reports that the line is empty and complete reports that a line break ended
+// it rather than EOF. Nothing is accumulated when the input is exhausted at a
+// line boundary.
+func (iter *Iter) readHeaderLine() (blank, complete bool, err error) {
+	continued := false
+	for {
+		endLen := lineEndingLen(iter.bufferedChunk())
+
+		line, more, err := iter.r.ReadLine()
+		if err == io.EOF {
+			// End of input is a legal header termination, not a failure.
+			return false, false, nil
+		}
+		if err != nil {
+			return false, false, err
+		}
+		if more {
+			// A fragment never carries the line ending.
+			endLen = 0
+		}
+		if !iter.appendHeader(line, endLen) {
+			return false, false, ErrHeaderTooLong
+		}
+		if more {
+			continued = true
+			continue
+		}
+		// A long line can leave an empty final fragment; that is a line ending,
+		// not a blank line.
+		return !continued && len(line) == 0 && endLen > 0, endLen > 0, nil
+	}
+}
+
+// appendHeader appends a consumed header line fragment and its ending to the
+// header block and accounts for both. It reports false when the block would
+// exceed WithMaxHeaderSize, in which case the bytes are counted but not kept.
+func (iter *Iter) appendHeader(line []byte, endLen int) bool {
+	ending := crlf[len(crlf)-endLen:]
+	iter.consume(line)
+	iter.consume(ending)
+
+	if len(iter.hdrScratch)+len(line)+len(ending) > iter.maxHeaderSize {
+		return false
+	}
+	iter.hdrScratch = append(iter.hdrScratch, line...)
+	iter.hdrScratch = append(iter.hdrScratch, ending...)
+	return true
+}
+
+// bufferedChunk returns the whole buffered window without consuming it. The
+// peek covers the buffer, not just the delimiter window, so the first line
+// break of the current line is visible whenever it fits the buffer.
+func (iter *Iter) bufferedChunk() []byte {
+	buf, _ := iter.r.Peek(iter.r.Size())
+	return buf
+}
+
+// lineEndingLen returns the length of the line break ending the first line of
+// chunk, or zero when chunk holds no line break.
+func lineEndingLen(chunk []byte) int {
+	i := bytes.IndexByte(chunk, '\n')
+	switch {
+	case i < 0:
+		return 0
+	case i > 0 && chunk[i-1] == '\r':
+		return 2
+	}
+	return 1
 }
 
 // EnterMultipart starts reading a multipart body using boundary. Nested calls
@@ -455,6 +658,8 @@ func (iter *Iter) NextPart() (PartBegin, error) {
 		f.section = sectionEpilogue
 	}
 	f.allowBare = true
+	f.hdrDone = false
+	iter.hdrValid = false
 	return PartBegin{
 		Final:           kind == delimFinal,
 		RawDelimiter:    raw,

@@ -645,3 +645,92 @@ func TestBodyLongerThanBufferDrains(t *testing.T) {
 	require.True(t, begin.Final)
 	require.Equal(t, int64(len(input)), iter.Offset())
 }
+
+func TestHeaderLargerThanBuffer(t *testing.T) {
+	big := strings.Repeat("x", 3*DefaultBufferSize)
+	input := "X-Big: " + big + "\r\n\r\nbody"
+
+	iter, err := New(strings.NewReader(input))
+	require.NoError(t, err)
+
+	hdr, err := iter.ReadHeader()
+	require.NoError(t, err)
+	require.Equal(t, big, hdr.Get("X-Big"))
+	require.Equal(t, "X-Big: "+big+"\r\n\r\n", string(iter.RawHeader()))
+}
+
+func TestHeaderTooLong(t *testing.T) {
+	input := "X: " + strings.Repeat("y", 1024) + "\r\n\r\n"
+
+	iter, err := New(strings.NewReader(input), WithMaxHeaderSize(128))
+	require.NoError(t, err)
+
+	_, err = iter.ReadHeader()
+	require.ErrorIs(t, err, ErrHeaderTooLong)
+}
+
+func TestRawHeaderPreservesLF(t *testing.T) {
+	iter, err := New(strings.NewReader("A: v\nB: w\n\nbody"))
+	require.NoError(t, err)
+
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+	require.Equal(t, "A: v\nB: w\n\n", string(iter.RawHeader()))
+}
+
+func TestHeaderOptional(t *testing.T) {
+	iter, err := New(strings.NewReader("--b\r\n\r\nbody\r\n--b--\r\n"))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+
+	// Reading a section without ReadHeader leaves the header bytes as ordinary
+	// section bytes.
+	got, err := io.ReadAll(iter)
+	require.NoError(t, err)
+	require.Equal(t, "\r\nbody", string(got))
+}
+
+func TestZeroLengthHeader(t *testing.T) {
+	iter, err := New(strings.NewReader("--b\r\n--b--\r\n"))
+	require.NoError(t, err)
+	require.NoError(t, iter.EnterMultipart("b"))
+
+	_, err = iter.NextPart()
+	require.NoError(t, err)
+
+	hdr, err := iter.ReadHeader()
+	require.NoError(t, err)
+	require.Zero(t, hdr.Len())
+	require.Empty(t, iter.RawHeader())
+
+	// The delimiter was not consumed by ReadHeader.
+	begin, err := iter.NextPart()
+	require.NoError(t, err)
+	require.True(t, begin.Final)
+}
+
+func TestTwoReadHeadersRejected(t *testing.T) {
+	iter, err := New(strings.NewReader("A: v\r\n\r\nbody"))
+	require.NoError(t, err)
+
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+
+	_, err = iter.ReadHeader()
+	require.ErrorIs(t, err, ErrInvalidState)
+}
+
+func TestHeaderOffsetExact(t *testing.T) {
+	const header = "A: v\r\nB: w\r\n\r\n"
+	iter, err := New(strings.NewReader(header + "body"))
+	require.NoError(t, err)
+
+	_, err = iter.ReadHeader()
+	require.NoError(t, err)
+	require.Equal(t, int64(len(header)), iter.Offset())
+	require.Equal(t, 3, iter.Lines())
+	require.Len(t, iter.RawHeader(), int(iter.Offset()))
+}
