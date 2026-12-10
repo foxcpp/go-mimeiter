@@ -905,7 +905,46 @@ func classifyDelimiter(buf []byte, dash string, limit int, atEOF bool) (delimKin
 		if core > limit {
 			return delimNone, 0, statusTooLong
 		}
-		return delimFinal, core, statusMatch
+
+		// Only linear whitespace may follow the closing "--", and the line must
+		// end there or at the end of the input. Anything else is body bytes, not
+		// a close-delimiter.
+		tail := rest[pad+2:]
+		pad2 := 0
+		for pad2 < len(tail) && (tail[pad2] == ' ' || tail[pad2] == '\t') {
+			pad2++
+		}
+		if core+pad2 > limit {
+			return delimNone, 0, statusTooLong
+		}
+		if pad2 == len(tail) {
+			if atEOF {
+				return delimFinal, core, statusMatch
+			}
+			return delimNone, 0, statusNeedMore
+		}
+		switch tail[pad2] {
+		case '\n':
+			if core+pad2+1 > limit {
+				return delimNone, 0, statusTooLong
+			}
+			return delimFinal, core, statusMatch
+		case '\r':
+			if pad2+1 >= len(tail) {
+				if atEOF {
+					return delimNone, 0, statusNoMatch
+				}
+				return delimNone, 0, statusNeedMore
+			}
+			if tail[pad2+1] != '\n' {
+				return delimNone, 0, statusNoMatch
+			}
+			if core+pad2+2 > limit {
+				return delimNone, 0, statusTooLong
+			}
+			return delimFinal, core, statusMatch
+		}
+		return delimNone, 0, statusNoMatch
 	}
 
 	return delimNone, 0, statusNoMatch

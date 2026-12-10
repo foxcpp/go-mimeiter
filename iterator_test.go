@@ -558,6 +558,51 @@ func TestDelimiterFinalAtEOF(t *testing.T) {
 		require.Equal(t, delimFinal, kind)
 		require.Equal(t, "--b--  ", string(raw))
 	})
+
+	// A close-delimiter must end at linear whitespace, a line break, or the end
+	// of the input. Anything else after the closing "--" is body bytes.
+	t.Run("junk after closing dashes is body", func(t *testing.T) {
+		iter, err := New(strings.NewReader("--b--junk\r\n--b--\r\n"))
+		require.NoError(t, err)
+
+		body, kind, raw, err := scanStep(t, iter, "b", true)
+		require.NoError(t, err)
+		require.Equal(t, delimFinal, kind)
+		require.Equal(t, "\r\n--b--\r\n", string(raw))
+		require.Equal(t, "--b--junk", string(body))
+	})
+
+	t.Run("single dash after boundary is body", func(t *testing.T) {
+		iter, err := New(strings.NewReader("--b-x\r\n--b--\r\n"))
+		require.NoError(t, err)
+
+		body, kind, raw, err := scanStep(t, iter, "b", true)
+		require.NoError(t, err)
+		require.Equal(t, delimFinal, kind)
+		require.Equal(t, "\r\n--b--\r\n", string(raw))
+		require.Equal(t, "--b-x", string(body))
+	})
+
+	t.Run("lone CR after closing dashes is body", func(t *testing.T) {
+		iter, err := New(strings.NewReader("--b--\rjunk\r\n--b--\r\n"))
+		require.NoError(t, err)
+
+		body, kind, raw, err := scanStep(t, iter, "b", true)
+		require.NoError(t, err)
+		require.Equal(t, delimFinal, kind)
+		require.Equal(t, "\r\n--b--\r\n", string(raw))
+		require.Equal(t, "--b--\rjunk", string(body))
+	})
+
+	t.Run("padding after closing dashes belongs to framing", func(t *testing.T) {
+		iter, err := New(strings.NewReader("--b-- \t \r\n"))
+		require.NoError(t, err)
+
+		_, kind, raw, err := scanStep(t, iter, "b", true)
+		require.NoError(t, err)
+		require.Equal(t, delimFinal, kind)
+		require.Equal(t, "--b-- \t \r\n", string(raw))
+	})
 }
 
 func TestDelimiterAtMaxBoundaryAcrossRefill(t *testing.T) {
@@ -640,6 +685,49 @@ func TestEnterMultipartValidation(t *testing.T) {
 		iter, err := New(strings.NewReader("x"))
 		require.NoError(t, err)
 		require.NoError(t, iter.EnterMultipart(strings.Repeat("x", maxBoundaryLen)))
+	})
+
+	t.Run("trailing linear whitespace trimmed", func(t *testing.T) {
+		iter, err := New(strings.NewReader("x"))
+		require.NoError(t, err)
+		require.NoError(t, iter.EnterMultipart("b \t  "))
+		require.Equal(t, "b", iter.Boundary())
+	})
+
+	t.Run("whitespace-only boundary rejected", func(t *testing.T) {
+		iter, err := New(strings.NewReader("x"))
+		require.NoError(t, err)
+		require.ErrorIs(t, iter.EnterMultipart("  \t"), ErrInvalidBoundary)
+		require.Empty(t, iter.Boundary())
+	})
+
+	t.Run("innermost frame reported", func(t *testing.T) {
+		input := "--outer\r\n" +
+			"Content-Type: multipart/alternative; boundary=inner\r\n" +
+			"\r\n" +
+			"--inner\r\n" +
+			"Content-Type: text/plain\r\n" +
+			"\r\n" +
+			"body\r\n" +
+			"--inner--\r\n" +
+			"\r\n--outer--\r\n"
+
+		iter, err := New(strings.NewReader(input), WithMaxNesting(3))
+		require.NoError(t, err)
+
+		require.NoError(t, iter.EnterMultipart("outer"))
+		require.Equal(t, "outer", iter.Boundary())
+
+		_, err = iter.NextPart()
+		require.NoError(t, err)
+		require.Equal(t, "outer", iter.Boundary())
+
+		require.NoError(t, iter.EnterMultipart("inner"))
+		require.Equal(t, "inner", iter.Boundary())
+
+		require.NoError(t, iter.ExitMultipart())
+		require.NoError(t, iter.ExitMultipart())
+		require.Empty(t, iter.Boundary())
 	})
 }
 

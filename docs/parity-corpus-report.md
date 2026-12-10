@@ -94,7 +94,7 @@ file, which is the intended behaviour.
 
 | Condition | `go-message` | `go-mimeiter` |
 |---|---|---|
-| close-delimiter followed by junk (`--b--junk`) | error `expecting a new Part` | accepted as the final delimiter |
+| close-delimiter followed by junk (`--b--junk`) | error `expecting a new Part` | treated as body bytes, so the frame reads as truncated |
 | `--boundary-x` | error `expecting a new Part; got line "--b-x\r\n"` | treated as body bytes |
 | truncated multipart | `multipart: NextPart: EOF` | `ErrTruncatedMultipart` |
 | zero-length part header (`--b\r\n--b--`) | `malformed MIME header line` | empty header, valid part |
@@ -107,17 +107,18 @@ message, they just attach the failure to a different number of enclosing levels.
 It cannot occur on a corpus of well-formed messages, and it is not treated as a
 behavioural divergence.
 
-### Defect found in `go-mimeiter`, documented and deliberately not fixed
+### Close-delimiter terminator
 
-`--b--junk` is accepted as a close-delimiter with `RawDelimiter == "\r\n--b--"`,
-leaving `junk` as epilogue. The library's own spec says a close-delimiter is
-`--boundary--` followed by optional LWSP then CRLF or EOF, and anything else is
-body. Cause: `classifyDelimiter`'s `case '-'` branch validates `rest[pad+1] ==
-'-'` and returns `delimFinal` without checking what follows the second dash,
-while the `'\n'` and `'\r'` branches both validate their terminator.
+A close-delimiter is `--boundary--` followed by optional linear whitespace and
+then a line break or the end of the input. Anything else after the closing
+dashes is body bytes, which is what `classifyDelimiter` enforces: `--b--junk`
+and `--b--\rjunk` stay body, while `--b-- \t \r\n` is framing that ends the
+multipart. `go-message` instead errors on all three.
 
-Fixing it would make the parser stricter than `go-message` (which errors), so it
-needs its own decision. It does not occur in either corpus.
+This is the behaviour the library's spec requires. It is stricter than
+`go-message`, so a message carrying junk after a close-delimiter parses as a
+truncated multipart here and as a hard error there. It does not occur in either
+corpus.
 
 ## Baseline's own round-trip
 

@@ -597,10 +597,10 @@ func baselineBody(r io.Reader, hdr textproto.Header, path string, depth int, out
 }
 
 func TestCompareReadReportsDivergence(t *testing.T) {
-	// A close-delimiter followed by junk is a documented divergence: go-message
-	// rejects it, Iter accepts it as the close-delimiter and treats "junk" as
-	// epilogue. Both parsers therefore yield different record counts.
-	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b--junk\r\n")
+	// A dash-boundary followed by a non-dash is body bytes for Iter, while
+	// go-message accepts it as a candidate and then fails. The two parsers
+	// therefore yield different record counts.
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b-x\r\n--b--\r\n")
 
 	res := compareRead("inline-divergent", msg)
 	require.NotEmpty(t, res.Differences)

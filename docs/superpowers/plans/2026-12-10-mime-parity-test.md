@@ -48,15 +48,13 @@ Divergence classes confirmed synthetically on malformed input (documented, **not
 
 | Condition | `go-message` | `go-mimeiter` |
 |---|---|---|
-| close-delimiter + junk (`--b--junk`) | error `expecting a new Part` | accepted as final |
+| close-delimiter + junk (`--b--junk`) | error `expecting a new Part` | body bytes, so the frame reads as truncated |
 | `--boundary-x` | error `multipart: expecting a new Part; got line "--b-x\r\n"` | body bytes |
 | truncated multipart | `multipart: NextPart: EOF` | `ErrTruncatedMultipart` |
 | zero-length part header (`--b\r\n--b--`) | `malformed MIME header line` | empty header, valid part |
 | bare-LF final delimiter | `expecting a new Part` | accepted |
 
 None of these occur in the CRLF-converted corpora. If a corpus does contain one, the test fails and the report names it; that is the intended behaviour, not a bug to work around.
-
-**Defect found in `go-mimeiter` (documented, deliberately not fixed):** `--b--junk` is accepted as a close-delimiter with `RawDelimiter == "\r\n--b--"`, leaving `junk` as epilogue. This violates the library's own spec, which says a close-delimiter is `--boundary--` then optional LWSP then CRLF/EOF, anything else being body. Cause: `iterator.go` `classifyDelimiter`'s `case '-'` branch validates `rest[pad+1] == '-'` and returns `delimFinal` without checking what follows the second dash, while the `'\n'` and `'\r'` branches both validate their terminator. Record this in the report; do not fix it here.
 
 ## Review Focus
 
@@ -310,10 +308,10 @@ git commit --no-gpg-sign -m "test: walk message trees with Iter" -m "Assisted-By
 
 ```go
 func TestCompareReadReportsDivergence(t *testing.T) {
-	// A close-delimiter followed by junk is a documented divergence: go-message
-	// rejects it, Iter accepts it as the close-delimiter and treats "junk" as
-	// epilogue. Both parsers therefore yield different record counts.
-	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b--junk\r\n")
+	// A dash-boundary followed by a non-dash is body bytes for Iter, while
+	// go-message accepts it as a candidate and then fails. The two parsers
+	// therefore yield different record counts.
+	msg := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b-x\r\n--b--\r\n")
 
 	res := compareRead("inline-divergent", msg)
 	require.NotEmpty(t, res.Differences)
@@ -607,7 +605,7 @@ Expected: PASS reporting exactly one file — proving the debugging mode works.
 
 - [ ] **Step 3: Write `docs/parity-corpus-report.md`**
 
-Record: exact commands, file counts, and per-test outcome with real numbers. Document the divergence classes from the findings table and the `--b--junk` defect, both explicitly marked as not fixed and not occurring in this corpus. State that no allowance table exists by design.
+Record: exact commands, file counts, and per-test outcome with real numbers. Document the divergence classes from the findings table, noting they are not fixed and do not occur in this corpus. State that no allowance table exists by design.
 
 - [ ] **Step 4: Commit**
 
