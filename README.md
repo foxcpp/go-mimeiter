@@ -145,8 +145,24 @@ Tree-walking overhead is a tie: on a deeply nested message with small parts both
 run at about 11.8 µs, the iterator with 64 allocations against 72. The
 advantage is in streaming body bytes, not in navigating structure.
 
+`BenchmarkDeepNested` measures the case that combines both: a generated tree of
+four and eight nested multiparts, where every level holds a leaf body and every
+body is read to the end (4 KiB leaves):
+
+| | ns/op | MB/s | allocs/op |
+|---|---|---|---|
+| `go-message/textproto`, 4 levels | 42 300 | 495 | 140 |
+| `go-mimeiter`, 4 levels | 31 300 | 670 | 121 |
+| `go-message/textproto`, 8 levels | 94 200 | 400 | 268 |
+| `go-mimeiter`, 8 levels | 59 100 | 640 | 222 |
+
+So the advantage grows with depth — about 1.36× at four levels and 1.60× at
+eight — because the baseline pays its per-part re-scan cost once per level while
+the iterator pays a single pass.
+
 ```sh
 go test ./ -run '^$' -bench 'Multipart' -benchmem
+go test ./ -run '^$' -bench 'BenchmarkDeepNested' -benchmem
 ```
 
 ## Behaviour worth knowing
